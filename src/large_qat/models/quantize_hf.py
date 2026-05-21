@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import torch
+from torch import nn
+
+from .utils_quant import QuantizeLinear
+
+
+LLAMA_QAT_LINEAR_NAMES = {
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+}
+
+
+@torch.no_grad()
+def quantize_llama_linears(model: nn.Module, w_bits: int, quant_config) -> nn.Module:
+    """Replace Hugging Face LLaMA projection linears with WinQ QAT linears."""
+
+    _replace_linears(model, w_bits=w_bits, quant_config=quant_config)
+    return model
+
+
+def _replace_linears(parent: nn.Module, w_bits: int, quant_config) -> None:
+    for child_name, child in list(parent.named_children()):
+        if isinstance(child, nn.Linear) and child_name in LLAMA_QAT_LINEAR_NAMES:
+            parent._modules[child_name] = _clone_quantized_linear(
+                child,
+                w_bits=w_bits,
+                quant_config=quant_config,
+            )
+        else:
+            _replace_linears(child, w_bits=w_bits, quant_config=quant_config)
+
+
+@torch.no_grad()
+def _clone_quantized_linear(
+    dense: nn.Linear,
+    w_bits: int,
+    quant_config,
+) -> QuantizeLinear:
+    quantized = QuantizeLinear(
+        dense.in_features,
+        dense.out_features,
+        bias=dense.bias is not None,
+        w_bits=w_bits,
+        config=quant_config,
+    )
+    quantized.to(device=dense.weight.device, dtype=dense.weight.dtype)
+    quantized.weight.copy_(dense.weight)
+    if dense.bias is not None:
+        quantized.bias.copy_(dense.bias)
+    quantized.train(dense.training)
+    return quantized
