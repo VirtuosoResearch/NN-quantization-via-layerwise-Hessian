@@ -16,6 +16,20 @@ class QATAlgorithmController:
     cage: Optional[CAGECorrection] = None
     winq: Optional[WinQReinitializer] = None
 
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "cage": None if self.cage is None else self.cage.state_dict(),
+            "winq": None if self.winq is None else self.winq.state_dict(),
+        }
+
+    def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
+        if not state:
+            return
+        if self.cage is not None and state.get("cage") is not None:
+            self.cage.load_state_dict(state["cage"])
+        if self.winq is not None and state.get("winq") is not None:
+            self.winq.load_state_dict(state["winq"])
+
     def step(self) -> Dict[str, float]:
         stats: Dict[str, float] = {}
         if self.cage is not None:

@@ -38,6 +38,7 @@ def main(args):
 
     exp_name = get_exp_name(args, distributed_backend)
     exp_dir = Path(args.results_base_folder) / exp_name
+    configure_checkpointing(args, exp_name)
     if distributed_backend.is_master_process() and args.wandb:
         wandb.init(
             project=args.wandb_project,
@@ -47,10 +48,13 @@ def main(args):
         wandb.define_metric("iter")
         wandb.define_metric("train/*", step_metric="iter")
         wandb.define_metric("val/*", step_metric="iter")
+        wandb.define_metric("final-val/*", step_metric="iter")
+        wandb.define_metric("measurements/*", step_metric="iter")
         wandb.define_metric("lr", step_metric="iter")
 
     print(f"Starting Experiment: {exp_name}")
     print(f"Experiment Directory: {exp_dir}")
+    print(f"Checkpoint Directory: {args.checkpoint_dir}")
     print(f"Config:\n{vars(args)}\n")
 
     print(f"Loading dataset: '{args.dataset}'")
@@ -154,19 +158,21 @@ def main(args):
 
     baseline_controller = make_qat_algorithm_controller(model, opt, args)
 
-    if (exp_dir / "ckpts" / "latest" / "main.pt").exists():
-        if not args.auto_resume:
+    latest_ckpt_dir = Path(args.checkpoint_dir) / "latest"
+    if args.resume_from is None and (latest_ckpt_dir / "main.pt").exists():
+        if not str_to_bool(args.auto_resume):
             raise ValueError(
-                f"The experiment dir {exp_dir} already exists. "
+                f"The checkpoint dir {latest_ckpt_dir} already exists. "
                 + "To resume training, set auto_resume=True. "
                 + "Otherwise, specify a different experiment name. "
             )
         else:
             # Auto resume overwrites resume_from
-            args.resume_from = str(exp_dir / "ckpts" / "latest")
+            args.resume_from = str(latest_ckpt_dir)
 
-    elif distributed_backend.is_master_process():
+    if distributed_backend.is_master_process():
         exp_dir.mkdir(parents=True, exist_ok=True)
+        Path(args.checkpoint_dir).mkdir(parents=True, exist_ok=True)
 
     stats = train(
         model=model,
@@ -199,50 +205,52 @@ def get_args():
     )
 
 
+def configure_checkpointing(args, exp_name):
+    repo_root = Path(__file__).resolve().parents[1]
+    default_ckpt_dir = repo_root / "results" / "ckpts" / exp_name
+    args.checkpoint_dir = str(Path(getattr(args, "checkpoint_dir", default_ckpt_dir)))
+
+    if args.latest_ckpt_interval <= 0:
+        args.latest_ckpt_interval = max(
+            1, args.log_interval or args.eval_interval or 100
+        )
+
+
+def str_to_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() not in {"0", "false", "no", "off"}
+    return bool(value)
+
+
 def get_exp_name(args, distributed_backend):
     """Returns the name of the experiment, used for saving models and wandb."""
     if args.experiment_name is not None:
-        return args.experiment_name
+        return f"{args.qat_baseline}_{args.experiment_name}"
 
-    rank = distributed_backend.rank
+    model_size = _get_model_size_name(args)
+    quant_suffix = _get_quantization_name(args)
 
     exp_name = (
-        f"{args.dataset}_{args.model}_nlayers{args.n_layer}"
-        f"_nhead{args.n_head}_lr{args.lr}"
-        f"_sched_{args.scheduler}_warmup{args.warmup_steps}"
-        f"_decay_{args.decay_type}_{args.wsd_fract_decay}"
-        f"_iter{args.iterations}"
-        f"_bs{args.batch_size}x{args.acc_steps}_ws{args.world_size}"
+        f"{args.dataset}_{args.qat_baseline}_{model_size}_{quant_suffix}"
+        f"_{args.model}"
     )
-    # for mup
-    if args.model == "mup_noam":
-        exp_name = (
-            f"{args.dataset}_{args.model}"
-            f"_opt{args.opt}"
-            f"_nlayers{args.n_layer}"
-            # f"_nhead{args.n_head}"
-            f"_lr{args.lr}"
-            f"_sched_{args.scheduler}"
-            f"_decay_{args.decay_type}"
-            # f"_warmup{args.warmup_steps}"
-            f"_iter{args.iterations}"
-            f"_init{args.init_std}_sce{args.scale_emb}"
-            f"_scd{args.scale_depth}"
-            # f"_bs{args.batch_size}x{args.acc_steps}_ws{args.world_size}"
-        )
     if args.wandb_run_prefix != "none":
         exp_name = args.wandb_run_prefix + "_" + exp_name
-    exp_name += f"_seed{args.seed - rank}"
-    exp_name += f"_data_seed{args.data_seed}"
-
-    if args.weight_average:
-        exp_name += f"_WA"
-    if args.opt == "SFAdamW":
-        exp_name += f"_beta1_{args.beta1}"
-        exp_name += f"_beta2_{args.beta2}"
-    if args.qat_baseline != "quest":
-        exp_name += f"_{args.qat_baseline}"
     return exp_name
+
+
+def _get_model_size_name(args):
+    if args.model_size is not None:
+        return args.model_size
+    return f"custom_nlayers{args.n_layer}_nembd{args.n_embd}_nhead{args.n_head}"
+
+
+def _get_quantization_name(args):
+    w_bits = 16 if args.w_quant == "NoQuantizer" else args.w_bits
+    a_bits = 16 if args.a_quant == "NoQuantizer" else args.a_bits
+    return f"W{w_bits}A{a_bits}"
 
 
 def get_data_readers(args, verbose=True):

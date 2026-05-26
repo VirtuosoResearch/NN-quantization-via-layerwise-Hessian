@@ -9,6 +9,7 @@ import wandb
 from tqdm import tqdm
 
 from logger.logger import DynamicsLogger
+from measurements import TrainingMeasurements
 from optim.weight_averaging import (
     WeightAverager,
     eval_ema,
@@ -58,16 +59,23 @@ def train(
         # other scenarios where some of these should change.
         print(f"\nResuming Training From {cfg.resume_from}")
         ckpt_dir = Path(cfg.resume_from)
-        curr_iter = load_checkpoint(
+        curr_iter, extra_state = load_checkpoint(
             model,
             opt,
             scheduler,
             ckpt_dir / "main.pt",
             cfg.device,
+            load_extra_state=True,
         )
+        if baseline_controller is not None:
+            baseline_controller.load_state_dict(
+                extra_state.get("baseline_controller", {})
+            )
         load_worker_state(ckpt_dir)
     else:
         curr_iter = 0
+
+    ckpt_root = Path(getattr(cfg, "checkpoint_dir", exp_dir / "ckpts"))
 
     if cfg.weight_average:
         # This does generally not support resuming training, but will work if
@@ -113,6 +121,9 @@ def train(
     train_reader.set_step(substep)
     stats = {"train_loss": [], "val_loss": [], "val_pp": [], "val_acc": []}
     model.train()
+    measurements = TrainingMeasurements.from_config(
+        not_compiled_model, cfg, distributed_backend.is_master_process()
+    )
 
     # Initialize the progress bar
     if distributed_backend.is_master_process():
@@ -124,17 +135,34 @@ def train(
         # Save permanent checkpoint
         if cfg.permanent_ckpt_interval > 0:
             if curr_iter % cfg.permanent_ckpt_interval == 0:
-                ckpt_dir = exp_dir / "ckpts" / str(curr_iter)
+                ckpt_dir = ckpt_root / str(curr_iter)
                 if distributed_backend.is_master_process():
-                    save_checkpoint(model, opt, scheduler, curr_iter, ckpt_dir)
+                    save_checkpoint(
+                        model,
+                        opt,
+                        scheduler,
+                        curr_iter,
+                        ckpt_dir,
+                        extra_state=_get_extra_checkpoint_state(baseline_controller),
+                    )
                 save_worker_state(ckpt_dir)
 
         # Save temporary checkpoint for resuming training
         if cfg.latest_ckpt_interval > 0:
-            if curr_iter % cfg.latest_ckpt_interval == 0 or curr_iter == cfg.iterations:
-                ckpt_dir = exp_dir / "ckpts" / "latest"
+            if (
+                curr_iter % cfg.latest_ckpt_interval == 0
+                or curr_iter == cfg.iterations
+            ):
+                ckpt_dir = ckpt_root / "latest"
                 if distributed_backend.is_master_process():
-                    save_checkpoint(model, opt, scheduler, curr_iter, ckpt_dir)
+                    save_checkpoint(
+                        model,
+                        opt,
+                        scheduler,
+                        curr_iter,
+                        ckpt_dir,
+                        extra_state=_get_extra_checkpoint_state(baseline_controller),
+                    )
                 save_worker_state(ckpt_dir)
 
         ws = distributed_backend.get_world_size()
@@ -200,6 +228,7 @@ def train(
             loss.backward()
             substep += 1
 
+        measurement_stats = measurements.step(curr_iter + 1)
         if cfg.grad_clip != 0.0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         if cfg.opt == "SFAdamW":
@@ -234,6 +263,7 @@ def train(
                 f"Train: Iter={curr_iter} ({epoch:0.3f} epochs) "
                 f"train_loss={train_loss:.3f} iter_dt={dt:.2e}s "
                 f"lr={current_lrs[0]:.2e}"
+                f"{measurements.format_log(measurement_stats)}"
             )
 
             if cfg.wandb:
@@ -245,9 +275,16 @@ def train(
                         "lr": current_lrs[0],
                         "iter_dt": dt,
                         **baseline_stats,
+                        **measurement_stats,
                     }
                 )
     return stats
+
+
+def _get_extra_checkpoint_state(baseline_controller):
+    if baseline_controller is None:
+        return {}
+    return {"baseline_controller": baseline_controller.state_dict()}
 
 
 def eval_and_log(

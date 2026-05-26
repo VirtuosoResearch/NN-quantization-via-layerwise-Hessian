@@ -41,8 +41,8 @@ conda environment:
 conda run -n qat python src/main.py \
   --model base \
   --n-layer 4 --n-head 4 --n-embd 256 \
-  --w-quant HadamardTrustQuantizer --w-quant-kwargs '{"bits": 4}' \
-  --a-quant HadamardTrustQuantizer --a-quant-kwargs '{"bits": 4}'
+  --w-bits 4 \
+  --a-bits 4
 ```
 
 Small-model architecture presets mirror CAGE's structural sizes:
@@ -53,8 +53,8 @@ Omit it to use custom architecture flags.
 ```bash
 conda run -n qat python src/main.py \
   --model llama --model-size 30M \
-  --w-quant HadamardTrustQuantizer --w-quant-kwargs '{"bits": 4}' \
-  --a-quant HadamardTrustQuantizer --a-quant-kwargs '{"bits": 4}'
+  --w-bits 4 \
+  --a-bits 4
 ```
 
 For standard STE:
@@ -64,8 +64,8 @@ conda run -n qat python src/main.py \
   --qat-baseline ste \
   --model base \
   --n-layer 4 --n-head 4 --n-embd 256 \
-  --w-quant STEQuantizer --w-quant-kwargs '{"bits": 4}' \
-  --a-quant STEQuantizer --a-quant-kwargs '{"bits": 4}'
+  --w-bits 4 \
+  --a-bits 4
 ```
 
 For CAGE:
@@ -74,8 +74,8 @@ For CAGE:
 conda run -n qat python src/main.py \
   --qat-baseline cage \
   --cage-lambda 0.1 --cage-silence-ratio 0.9 \
-  --w-quant ClipQuantizer --w-quant-kwargs '{"bits": 4}' \
-  --a-quant ClipQuantizer --a-quant-kwargs '{"bits": 4}'
+  --w-bits 4 \
+  --a-bits 4
 ```
 
 For WinQ-style small-model training with optional small-model weight noise:
@@ -85,8 +85,8 @@ conda run -n qat python src/main.py \
   --qat-baseline winq \
   --winq-reinit-steps 100 --winq-reinit-alpha 0.2 \
   --winq-noise-sigma 1e-3 --winq-noise-location pre \
-  --w-quant LSQPlusWeightQuantizer --w-quant-kwargs '{"bits": 4}' \
-  --a-quant NoQuantizer
+  --w-bits 4 \
+  --a-bits 4
 ```
 
 ## Large Models

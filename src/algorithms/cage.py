@@ -41,6 +41,16 @@ class CAGECorrection:
             "cage/avg_error_norm": 0.0,
         }
 
+    def state_dict(self) -> Dict[str, object]:
+        return {
+            "step_count": self.step_count,
+            "stats": self.stats,
+        }
+
+    def load_state_dict(self, state: Dict[str, object]) -> None:
+        self.step_count = int(state.get("step_count", 0))
+        self.stats = dict(state.get("stats", self.stats))
+
     @staticmethod
     def _parameter_quantizer(parameter: Tensor) -> Optional[Tensor]:
         quantizer = getattr(parameter, "quantizer", None)

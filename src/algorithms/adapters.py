@@ -12,6 +12,7 @@ class QuantizedWeightHandle:
     weight: torch.nn.Parameter
     quantized_weight: Callable[[], torch.Tensor]
     reset_noise: Callable[[], None]
+    name: str = ""
 
 
 def _quantized_weight_for(module: torch.nn.Module) -> torch.Tensor:
@@ -35,7 +36,7 @@ def iter_quantized_weight_handles(
 ) -> Iterable[QuantizedWeightHandle]:
     """Yield quantized linear-like modules from small and large QAT paths."""
 
-    for module in model.modules():
+    for name, module in model.named_modules():
         weight = getattr(module, "weight", None)
         if not isinstance(weight, torch.nn.Parameter):
             continue
@@ -46,6 +47,7 @@ def iter_quantized_weight_handles(
             weight=weight,
             quantized_weight=lambda module=module: _quantized_weight_for(module),
             reset_noise=lambda module=module: _reset_noise_for(module),
+            name=name,
         )
 
 

@@ -1,5 +1,6 @@
 from pathlib import Path
 import random
+import os
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -242,29 +243,37 @@ def eval_sweep_alphath(
     return x_axis, y_axis_acc, y_axis_pp, y_axis_loss
 
 
-def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path):
+def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, extra_state=None):
     if isinstance(model, torch.nn.parallel.DistributedDataParallel):
         model = model.module
 
     checkpoint = {
         "model": model.state_dict(),
         "optimizer": opt.state_dict(),
-        "scheduler": scheduler.state_dict(),
+        "scheduler": None if scheduler is None else scheduler.state_dict(),
         "itr": itr,
+        "extra_state": extra_state or {},
     }
     ckpt_dir.mkdir(exist_ok=True, parents=True)
-    torch.save(checkpoint, ckpt_dir / "main.pt")
+    tmp_path = ckpt_dir / "main.pt.tmp"
+    final_path = ckpt_dir / "main.pt"
+    torch.save(checkpoint, tmp_path)
+    os.replace(tmp_path, final_path)
 
 
-def load_checkpoint(model, opt, scheduler, ckpt_path, device):
+def load_checkpoint(model, opt, scheduler, ckpt_path, device, load_extra_state=False):
     if isinstance(model, torch.nn.parallel.DistributedDataParallel):
         model = model.module
 
-    ckpt = torch.load(ckpt_path, map_location=device)
+    ckpt = _torch_load(ckpt_path, map_location=device)
     model.load_state_dict(ckpt["model"])
-    opt.load_state_dict(ckpt["optimizer"])
-    scheduler.load_state_dict(ckpt["scheduler"])
+    if opt is not None:
+        opt.load_state_dict(ckpt["optimizer"])
+    if scheduler is not None and ckpt.get("scheduler") is not None:
+        scheduler.load_state_dict(ckpt["scheduler"])
     itr = ckpt["itr"]
+    if load_extra_state:
+        return itr, ckpt.get("extra_state", {})
     return itr
 
 
@@ -272,19 +281,32 @@ def save_worker_state(ckpt_dir: Path):
     # Dataloader, rng states
     worker_state = {
         "rng_torch_cpu": torch.random.get_rng_state(),
-        "rng_torch_gpu": torch.cuda.get_rng_state(),
+        "rng_torch_gpu": (
+            torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+        ),
         "rng_np": np.random.get_state(),
         "rng_python": random.getstate(),
     }
     rank = 0 if not dist.is_initialized() else dist.get_rank()
     ckpt_dir.mkdir(exist_ok=True, parents=True)
-    torch.save(worker_state, ckpt_dir / f"worker_{rank}.pt")
+    tmp_path = ckpt_dir / f"worker_{rank}.pt.tmp"
+    final_path = ckpt_dir / f"worker_{rank}.pt"
+    torch.save(worker_state, tmp_path)
+    os.replace(tmp_path, final_path)
 
 
 def load_worker_state(ckpt_dir: Path):
     rank = 0 if not dist.is_initialized() else dist.get_rank()
-    worker_state = torch.load(ckpt_dir / f"worker_{rank}.pt")
+    worker_state = _torch_load(ckpt_dir / f"worker_{rank}.pt")
     torch.random.set_rng_state(worker_state["rng_torch_cpu"])
-    torch.cuda.set_rng_state(worker_state["rng_torch_gpu"])
+    if worker_state.get("rng_torch_gpu") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state(worker_state["rng_torch_gpu"])
     np.random.set_state(worker_state["rng_np"])
     random.setstate(worker_state["rng_python"])
+
+
+def _torch_load(path, map_location=None):
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
