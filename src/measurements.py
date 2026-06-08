@@ -16,6 +16,17 @@ MODEL_MEASUREMENTS: dict[str, ModelMeasurement] = {
     "q_weight_l2_distance": lambda model: quantized_weight_l2_distance_measurements(model),
 }
 DEFAULT_MODEL_MEASUREMENTS = tuple(MODEL_MEASUREMENTS)
+OPTIMAL_GAUSSIAN_SCALES = {
+    1: 0.7978845587140913,
+    1.585: 1.2240089519030855,
+    2: 1.4935346200015913,
+    3: 2.051068354131873,
+    4: 2.513930578568423,
+    5: 2.9160938834961225,
+    6: 3.276597282593217,
+    7: 3.6010497188221655,
+    8: 3.884938678807525,
+}
 
 
 def measure_model(
@@ -121,11 +132,20 @@ def _global_l2_norm(norm_squares: list[torch.Tensor]) -> float:
 
 
 @dataclass(frozen=True)
+class QuantizedWeightSnapshot:
+    name: str
+    weight: torch.Tensor
+    quantized_weight: torch.Tensor
+    code: torch.Tensor
+
+
+@dataclass
 class TrainingMeasurements:
     model: torch.nn.Module
     interval: int
     names: tuple[str, ...] = DEFAULT_MODEL_MEASUREMENTS
     prefix: str = "measurements"
+    measure_code_transitions: bool = False
 
     @classmethod
     def from_config(
@@ -137,16 +157,35 @@ class TrainingMeasurements:
         interval = getattr(cfg, "measurement_interval", None)
         if interval is None:
             interval = getattr(cfg, "log_interval", 0)
-        return cls(model=model, interval=interval)
+        if getattr(cfg, "measure_code_transitions", False):
+            return CodeTransitionTrainingMeasurements(model=model, interval=interval)
+        return cls(
+            model=model,
+            interval=interval,
+        )
 
     def step(self, iteration: int) -> dict[str, float]:
-        if self.interval <= 0 or iteration % self.interval != 0:
+        if self.interval <= 0:
             return {}
 
-        return {
+        transition_measurements = self._measure_code_transition_step()
+        if iteration % self.interval != 0:
+            return {}
+
+        measurements = {
             f"{self.prefix}/{name}": value
             for name, value in measure_model(self.model, self.names).items()
         }
+        measurements.update(
+            {
+                f"{self.prefix}/{name}": value
+                for name, value in transition_measurements.items()
+            }
+        )
+        return measurements
+
+    def _measure_code_transition_step(self) -> dict[str, float]:
+        return {}
 
     @staticmethod
     def format_log(measurements: Mapping[str, float]) -> str:
@@ -161,6 +200,140 @@ class TrainingMeasurements:
         if not values:
             return ""
         return f" {values}"
+
+
+class CodeTransitionTrainingMeasurements(TrainingMeasurements):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        interval: int,
+        names: tuple[str, ...] = DEFAULT_MODEL_MEASUREMENTS,
+        prefix: str = "measurements",
+    ):
+        super().__init__(
+            model=model,
+            interval=interval,
+            names=names,
+            prefix=prefix,
+            measure_code_transitions=True,
+        )
+        self._previous_snapshots = _snapshot_quantized_weights(model)
+
+    def _measure_code_transition_step(self) -> dict[str, float]:
+        current_snapshots = _snapshot_quantized_weights(self.model)
+        measurements = _code_transition_measurements(
+            self._previous_snapshots, current_snapshots
+        )
+        self._previous_snapshots = current_snapshots
+        return measurements
+
+
+@torch.no_grad()
+def _snapshot_quantized_weights(
+    model: torch.nn.Module,
+) -> list[QuantizedWeightSnapshot]:
+    snapshots = []
+    for handle in iter_quantized_weight_handles(model):
+        weight = handle.weight.detach().float()
+        quantized_weight = handle.quantized_weight().detach().float()
+        snapshots.append(
+            QuantizedWeightSnapshot(
+                name=handle.name,
+                weight=weight.cpu().clone(),
+                quantized_weight=quantized_weight.cpu().clone(),
+                code=_quantization_code(handle.module, weight, quantized_weight)
+                .cpu()
+                .clone(),
+            )
+        )
+    return snapshots
+
+
+def _code_transition_measurements(
+    previous_snapshots: list[QuantizedWeightSnapshot],
+    current_snapshots: list[QuantizedWeightSnapshot],
+) -> dict[str, float]:
+    if not previous_snapshots or not current_snapshots:
+        return {}
+
+    previous_by_name = {snapshot.name: snapshot for snapshot in previous_snapshots}
+    changed_entries = 0
+    total_entries = 0
+    quantized_delta_norm_squares = []
+    weight_delta_norm_squares = []
+
+    for current in current_snapshots:
+        previous = previous_by_name.get(current.name)
+        if previous is None:
+            continue
+
+        current_code = current.code
+        previous_code = previous.code
+        if current_code.shape != previous_code.shape:
+            continue
+
+        changed_entries += torch.count_nonzero(current_code != previous_code).item()
+        total_entries += current_code.numel()
+        quantized_delta_norm_squares.append(
+            torch.linalg.vector_norm(
+                current.quantized_weight - previous.quantized_weight
+            ).square()
+        )
+        weight_delta_norm_squares.append(
+            torch.linalg.vector_norm(current.weight - previous.weight).square()
+        )
+
+    if total_entries == 0 or not weight_delta_norm_squares:
+        return {}
+
+    quantized_delta = _global_l2_norm(quantized_delta_norm_squares)
+    weight_delta = _global_l2_norm(weight_delta_norm_squares)
+    deur = quantized_delta / (weight_delta + 1e-12)
+    return {
+        "code_transition_rate": changed_entries / total_entries,
+        "deployment_effective_update_ratio": deur,
+        "intra_cell_waste_ratio": 1.0 - min(max(deur, 0.0), 1.0),
+    }
+
+
+def _quantization_code(
+    module: torch.nn.Module,
+    weight: torch.Tensor,
+    quantized_weight: torch.Tensor,
+) -> torch.Tensor:
+    quantizer = getattr(module, "weight_quantizer", None)
+    if quantizer is None:
+        return quantized_weight
+
+    if quantizer.__class__.__name__.lower().startswith(("hadamard", "halfhadamard")):
+        return quantized_weight
+
+    levels = getattr(quantizer, "levels", None)
+    if levels is not None:
+        std = torch.sqrt(torch.mean(weight**2, dim=-1, keepdim=True)) + 1e-8
+        normalized = weight / std
+        distances = torch.abs(normalized.unsqueeze(-1) - levels.to(weight.device))
+        return torch.argmin(distances, dim=-1)
+
+    bits = getattr(quantizer, "bits", None)
+    n_levels = getattr(quantizer, "n_levels", None)
+    if bits not in OPTIMAL_GAUSSIAN_SCALES or n_levels is None:
+        return quantized_weight
+
+    scale = (
+        OPTIMAL_GAUSSIAN_SCALES[bits]
+        * torch.sqrt(torch.mean(weight**2, dim=-1, keepdim=True))
+        + 1e-8
+    )
+    centered = getattr(quantizer, "centered", True)
+    if centered:
+        step = 2 * scale / (n_levels - 1)
+        clipped = torch.clamp(weight, -scale, scale)
+        return torch.round(clipped / step + 0.5)
+
+    step = 2 * scale / n_levels
+    clipped = torch.clamp(weight, -scale * (n_levels - 2) / n_levels, scale)
+    return torch.round(clipped / step)
 
 
 class DisabledTrainingMeasurements(TrainingMeasurements):

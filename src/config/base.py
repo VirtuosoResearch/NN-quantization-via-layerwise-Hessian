@@ -1,9 +1,15 @@
 import distributed
 import json
+from pathlib import Path
 
 from models.quantization import QUANTIZER_CLASSES
 
 from .model_sizes import MODEL_SIZE_PRESETS, apply_model_size_preset
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DATASETS_DIR = REPO_ROOT.parent / "dataset"
+DEFAULT_HF_CACHE_DIR = DEFAULT_DATASETS_DIR / ".hf_cache"
 
 
 DEFAULT_BASELINE_QUANTIZERS = {
@@ -59,6 +65,11 @@ def parse_args(base_parser, args, namespace):
         default=None,
         type=int,
         help="Training measurement interval. Defaults to --log-interval.",
+    )
+    parser.add_argument(
+        "--measure-code-transitions",
+        action="store_true",
+        help="Log adjacent-step quantized weight transition metrics.",
     )
 
     # Checkpointing
@@ -162,7 +173,8 @@ def parse_args(base_parser, args, namespace):
     )
 
     # Dataset params
-    parser.add_argument("--datasets-dir", type=str, default="../../datasets/")
+    parser.add_argument("--datasets-dir", type=str, default=str(DEFAULT_DATASETS_DIR))
+    parser.add_argument("--hf-cache-dir", type=str, default=str(DEFAULT_HF_CACHE_DIR))
     parser.add_argument(
         "--dataset",
         default="slimpajama",
@@ -280,7 +292,7 @@ def parse_args(base_parser, args, namespace):
         default="linear_ramp",
         choices=["linear_ramp", "constant"],
     )
-    parser.add_argument("--winq-reinit-steps", default=100, type=int)
+    parser.add_argument("--winq-reinit-steps", default=10000, type=int)
     parser.add_argument("--winq-reinit-alpha", default=0.2, type=float)
     parser.add_argument("--winq-noise-sigma", default=0.0, type=float)
     parser.add_argument(

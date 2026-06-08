@@ -19,6 +19,7 @@ from optim.utils import cos_inf_schedule, wsd_schedule
 
 
 def main(args):
+    configure_hf_cache(args)
     distributed_backend = distributed.make_backend_from_args(args)
     args = distributed_backend.get_adjusted_args_for_process(args)
     args.world_size = distributed_backend.get_world_size()
@@ -282,6 +283,16 @@ def get_data_readers(args, verbose=True):
         "train": train_reader,
         "val": val_reader,
     }
+
+
+def configure_hf_cache(args):
+    cache_dir = Path(args.hf_cache_dir).expanduser().resolve()
+    datasets_cache = cache_dir / "datasets"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    datasets_cache.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = str(cache_dir)
+    os.environ["HF_DATASETS_CACHE"] = str(datasets_cache)
+    print(f"Hugging Face cache: {cache_dir}")
 
 
 if __name__ == "__main__":
