@@ -51,7 +51,9 @@ def main(args):
         wandb.define_metric("val/*", step_metric="iter")
         wandb.define_metric("final-val/*", step_metric="iter")
         wandb.define_metric("measurements/*", step_metric="iter")
+        wandb.define_metric("winq/*", step_metric="iter")
         wandb.define_metric("lr", step_metric="iter")
+        wandb.define_metric("iter_dt", step_metric="iter")
 
     print(f"Starting Experiment: {exp_name}")
     print(f"Experiment Directory: {exp_dir}")
@@ -227,19 +229,35 @@ def str_to_bool(value):
 
 def get_exp_name(args, distributed_backend):
     """Returns the name of the experiment, used for saving models and wandb."""
+    nso_suffix = _get_nso_suffix(args)
     if args.experiment_name is not None:
-        return f"{args.qat_baseline}_{args.experiment_name}"
+        return f"{args.qat_baseline}_{args.experiment_name}{nso_suffix}"
 
     model_size = _get_model_size_name(args)
     quant_suffix = _get_quantization_name(args)
 
     exp_name = (
         f"{args.dataset}_{args.qat_baseline}_{model_size}_{quant_suffix}"
-        f"_{args.model}"
+        f"_{args.model}{nso_suffix}"
     )
     if args.wandb_run_prefix != "none":
         exp_name = args.wandb_run_prefix + "_" + exp_name
     return exp_name
+
+
+def _uses_winq_noise(args):
+    return (
+        args.qat_baseline == "winq"
+        and args.winq_noise_sigma != 0.0
+        and args.winq_noise_location != "none"
+    )
+
+
+def _get_nso_suffix(args):
+    if not _uses_winq_noise(args):
+        return ""
+    sigma = f"{args.winq_noise_sigma:g}".replace(".", "p").replace("-", "m")
+    return f"_nso{sigma}"
 
 
 def _get_model_size_name(args):
