@@ -74,6 +74,7 @@ def make_qat_algorithm_controller(
                 model=model,
                 every=cfg.winq_reinit_steps,
                 alpha=cfg.winq_reinit_alpha,
+                module_order=getattr(cfg, "layerwise_qat_order_modules", None),
             )
         )
 

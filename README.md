@@ -7,7 +7,9 @@ Face LLaMA checkpoints, WinQ weight QAT linears, JSONL text packing, and the
 
 ```text
 src/algorithms/       shared CAGE correction and WinQ reinitialization
+src/analysis/         layerwise sensitivity analysis, DP allocation, bit config
 src/main.py           QuEST-style small GPT/LLaMA training entrypoint
+src/checkpoint_spectrum.py  SLQ Fisher/Hessian spectrum for saved checkpoints
 src/large_main.py     Hugging Face large LLaMA QAT entrypoint
 src/models/           small-model QuEST models and quantizers
 src/large_qat/        large-model JSONL data, Trainer callback, HF adapters
@@ -83,11 +85,189 @@ For WinQ-style small-model training with optional small-model weight noise:
 ```bash
 conda run -n qat python src/main.py \
   --qat-baseline winq \
-  --winq-reinit-steps 100 --winq-reinit-alpha 0.2 \
+  --winq-reinit-steps 200 --winq-reinit-alpha 0.2 \
   --winq-noise-sigma 1e-3 --winq-noise-location pre \
   --w-bits 4 \
   --a-bits 4
 ```
+
+## Layerwise Analysis (Small Models)
+
+Layerwise analysis assigns **per-module weight bit widths** to quantized linear
+layers instead of using one uniform bit width everywhere. The basic unit is each
+small-model `QuantizedLinear` weight module (for the 30M LLaMA preset this is
+30 modules: 6 blocks x attention + MLP projections).
+
+The workflow has three stages and reuses the existing small-model QAT stack:
+
+1. **Analyze** module sensitivity with `src/analysis/layerwise_runner.py`.
+2. **Allocate** mixed precision with DP in `src/analysis/layerwise_allocate.py`.
+3. **Train** with `src/main.py --layerwise-bit-config ...`, optionally combined
+   with `--qat-baseline ste|cage|winq`.
+
+Analysis and allocation operate on the same module handles as CAGE/WinQ through
+`algorithms.adapters.iter_quantized_weight_handles()`. During training,
+`apply_layerwise_bit_config()` sets each module's quantizer bits before QAT
+starts. Checkpoints store weights only, so bit widths must be reapplied from the
+JSON config when evaluating checkpoints or running spectrum analysis.
+
+Supported analysis metrics include `quant_error`, `loss_damage`,
+`directional_hessian` / `directional_q`, `grad_dot_delta`, and
+`hutchinson_trace`. For the small 30M model, start with a small number of
+calibration batches to avoid GPU OOM:
+
+```bash
+mkdir -p exps/layerwise/compare
+```
+
+**Stage 1: analysis**
+
+```bash
+conda run -n qat python src/analysis/layerwise_runner.py \
+  --analysis-path small \
+  --metrics directional_hessian,grad_dot_delta,quant_error \
+  --num-batches 1 \
+  --out-json exps/layerwise/compare/analysis_hessian.json \
+  --out-csv exps/layerwise/compare/analysis_hessian.csv \
+  -- --model llama --model-size 30M \
+     --dataset wikitext \
+     --datasets-dir ./dataset \
+     --w-bits 4 --a-bits 4 \
+     --batch-size 2 --sequence-length 128 \
+     --seed 0 --data-seed 1337
+```
+
+**Stage 2: bit allocation**
+
+Hessian-based allocation (`directional_q` score):
+
+```bash
+conda run -n qat python src/analysis/layerwise_allocate.py \
+  --analysis-json exps/layerwise/compare/analysis_hessian.json \
+  --score directional_q \
+  --target-avg-bits 4 \
+  --bits 2,3,4,6,8 \
+  --order omega_desc \
+  --out-bit-config exps/layerwise/compare/bit_config_hessian.json \
+  --out-csv exps/layerwise/compare/bit_config_hessian.csv
+```
+
+Quant-error-based allocation:
+
+```bash
+conda run -n qat python src/analysis/layerwise_runner.py \
+  --analysis-path small \
+  --metrics quant_error \
+  --num-batches 1 \
+  --out-json exps/layerwise/compare/analysis_quant.json \
+  -- --model llama --model-size 30M \
+     --dataset wikitext \
+     --datasets-dir ./dataset \
+     --w-bits 4 --a-bits 4 \
+     --batch-size 2 --sequence-length 128
+
+conda run -n qat python src/analysis/layerwise_allocate.py \
+  --analysis-json exps/layerwise/compare/analysis_quant.json \
+  --score quant_delta_l2 \
+  --target-avg-bits 4 \
+  --bits 2,3,4,6,8 \
+  --out-bit-config exps/layerwise/compare/bit_config_quant.json
+```
+
+**Stage 3: layerwise QAT training**
+
+Uniform W4 baseline:
+
+```bash
+conda run -n qat python src/main.py \
+  --experiment-name winq_uniform_w4 \
+  --qat-baseline winq \
+  --model llama --model-size 30M \
+  --dataset wikitext \
+  --datasets-dir ./dataset \
+  --w-bits 4 --a-bits 4 \
+  --batch-size 2 --acc-steps 4 --sequence-length 128 \
+  --iterations 2000 --eval-interval 500 \
+  --seed 0 --data-seed 1337
+```
+
+Layerwise Hessian allocation with WinQ:
+
+```bash
+conda run -n qat python src/main.py \
+  --experiment-name winq_lw_hessian_w4 \
+  --qat-baseline winq \
+  --model llama --model-size 30M \
+  --dataset wikitext \
+  --datasets-dir ./dataset \
+  --w-bits 4 --a-bits 4 \
+  --batch-size 2 --acc-steps 4 --sequence-length 128 \
+  --iterations 2000 --eval-interval 500 \
+  --layerwise-bit-config exps/layerwise/compare/bit_config_hessian.json \
+  --seed 0 --data-seed 1337
+```
+
+Training flags:
+
+- `--layerwise-bit-config PATH`: JSON with per-module `bits` and optional
+  `qat_order`.
+- `--layerwise-bit-config-strict`: fail if any listed module is missing.
+- `--layerwise-qat-order PATH`: optional override for WinQ module traversal
+  order. If omitted, `qat_order` from the bit config is used when present.
+
+For WinQ, `qat_order` only affects reinitialization traversal order; it is not
+progressive quantization. CAGE ignores order and still applies correction to
+all quantized weight modules each step.
+
+## Checkpoint Hessian Spectrum
+
+`src/checkpoint_spectrum.py` estimates a checkpoint's Fisher/Hessian eigenvalue
+spectrum with SLQ. It restores training settings from `exps/{experiment}/summary.json`,
+loads the checkpoint, reapplies layerwise bit config when present, and writes
+JSON/PT summaries plus an optional PNG histogram.
+
+```bash
+conda run -n qat python src/checkpoint_spectrum.py \
+  results/ckpts/winq_lw_hessian_w4/2000/main.pt \
+  --output-dir results/spectrum/compare_w4 \
+  --mode hessian \
+  --num-lanczos 100 \
+  --num-probes 3 \
+  --device cuda:0 \
+  --seed 0
+```
+
+Do not set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` for spectrum runs
+on this setup. If plotting fails because `matplotlib` is missing, JSON and PT
+outputs are still written.
+
+## Outputs and Version Control
+
+Run all commands from the repository root.
+
+| Output | Location |
+| --- | --- |
+| Training metrics | `exps/{experiment_name}/summary.json` |
+| Checkpoints | `results/ckpts/{experiment_name}/` |
+| Layerwise analysis/allocation artifacts | `exps/layerwise/...` (local generated files) |
+| Spectrum estimates | `results/spectrum/...` |
+
+By default, datasets are expected at `../dataset` relative to the repo root.
+If your data lives inside the repo, pass `--datasets-dir ./dataset` as in the
+examples above.
+
+The following paths are gitignored and should **not** be committed:
+
+- `exps/` experiment logs and generated analysis outputs
+- `results/` checkpoints and spectrum artifacts
+- `wandb/` run logs
+- `__pycache__/` and `*.pyc`
+- local dataset caches
+
+Commit source under `src/analysis/`, integration changes in `src/main.py`,
+`src/config/base.py`, `src/checkpoint_spectrum.py`, and README updates. Keep
+large generated JSON/CSV, checkpoints, and plots local unless you intentionally
+add a small checked-in example elsewhere.
 
 ## Large Models
 

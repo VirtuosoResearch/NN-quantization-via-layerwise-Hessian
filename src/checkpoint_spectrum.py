@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from algorithms.adapters import configure_small_model_winq_noise
+from analysis.layerwise_bit_config import apply_layerwise_bit_config
 from data.utils import DataReader, get_dataset
 from models.quantization import SLQ
 from models.utils import get_model
@@ -108,6 +109,13 @@ def training_type_context(cfg: argparse.Namespace, device: str):
 
 
 def configure_training_forward_state(model: nn.Module, cfg: argparse.Namespace) -> None:
+    layerwise_bit_config = getattr(cfg, "layerwise_bit_config", None)
+    if layerwise_bit_config:
+        apply_layerwise_bit_config(
+            model,
+            layerwise_bit_config,
+            strict=getattr(cfg, "layerwise_bit_config_strict", False),
+        )
     if getattr(cfg, "qat_baseline", None) == "winq":
         configure_small_model_winq_noise(
             model,
@@ -581,7 +589,13 @@ def save_result(
     )
     with open(json_path, "w") as f:
         json.dump(summary, f, indent=2)
-    plot_spectrum_histogram(nodes, weights, summary, plot_path)
+    try:
+        plot_spectrum_histogram(nodes, weights, summary, plot_path)
+    except Exception as exc:
+        print(
+            f"[spectrum] warning: failed to write plot to {plot_path}: {exc}",
+            flush=True,
+        )
 
 
 def plot_spectrum_histogram(

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional, Sequence
 
 import torch
 
@@ -10,13 +10,22 @@ from .adapters import iter_quantized_weight_handles
 class WinQReinitializer:
     """Periodic interpolation W <- alpha * W + (1 - alpha) * Q(W)."""
 
-    def __init__(self, model: torch.nn.Module, every: int, alpha: float):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        every: int,
+        alpha: float,
+        module_order: Optional[Sequence[str]] = None,
+    ):
         if every <= 0:
             raise ValueError("winq_reinit_steps must be positive")
         if not 0.0 <= alpha <= 1.0:
             raise ValueError("winq_reinit_alpha must be in [0, 1]")
 
-        self.handles = tuple(iter_quantized_weight_handles(model))
+        self.handles = _ordered_handles(
+            tuple(iter_quantized_weight_handles(model)),
+            module_order,
+        )
         self.every = int(every)
         self.alpha = float(alpha)
         self.step_count = 0
@@ -57,3 +66,13 @@ class WinQReinitializer:
             "winq/avg_reinit_error_norm": error_norm_sum / max(1, len(self.handles)),
         }
         return self.stats
+
+
+def _ordered_handles(handles, module_order: Optional[Sequence[str]]):
+    if not module_order:
+        return handles
+
+    rank = {name: idx for idx, name in enumerate(module_order)}
+    return tuple(
+        sorted(handles, key=lambda handle: (rank.get(handle.name, len(rank)), handle.name))
+    )
