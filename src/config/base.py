@@ -292,7 +292,8 @@ def parse_args(base_parser, args, namespace):
         default="linear_ramp",
         choices=["linear_ramp", "constant"],
     )
-    parser.add_argument("--winq-reinit-steps", default=10000, type=int)
+    # change to 200 from 10k
+    parser.add_argument("--winq-reinit-steps", default=200, type=int)
     parser.add_argument("--winq-reinit-alpha", default=0.2, type=float)
     parser.add_argument("--winq-noise-sigma", default=0.0, type=float)
     parser.add_argument(
@@ -301,6 +302,26 @@ def parse_args(base_parser, args, namespace):
         choices=["none", "pre", "post", "both"],
     )
     parser.add_argument("--winq-freeze-noise", action="store_true")
+    parser.add_argument(
+        "--layerwise-bit-config",
+        default=None,
+        type=str,
+        help="Optional JSON file with per-module weight bit widths from layerwise analysis.",
+    )
+    parser.add_argument(
+        "--layerwise-bit-config-strict",
+        action="store_true",
+        help="Error if any module listed in --layerwise-bit-config is not found.",
+    )
+    parser.add_argument(
+        "--layerwise-qat-order",
+        default=None,
+        type=str,
+        help=(
+            "Optional JSON file with a qat_order list. If omitted, qat_order from "
+            "--layerwise-bit-config is used when present."
+        ),
+    )
 
     parsed_args = parser.parse_args(args, namespace)
     apply_model_size_preset(parsed_args)
