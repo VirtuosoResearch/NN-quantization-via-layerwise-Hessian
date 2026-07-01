@@ -2,6 +2,7 @@ from pathlib import Path
 import random
 import os
 import numpy as np
+import schedulefree
 import torch
 import torch.nn.functional as F
 from contextlib import nullcontext
@@ -9,6 +10,7 @@ import torch.distributed as dist
 import math
 import wandb
 
+from config.base import str_to_bool
 from tqdm.auto import trange
 
 
@@ -22,6 +24,138 @@ def get_batch(datareader, device="cpu"):
         x = x.to(device)
         y = y.to(device)
     return x, y
+
+
+def build_optimizer(args, group_specs):
+    if args.opt == "adamw":
+        return torch.optim.AdamW(
+            group_specs,
+            lr=args.lr,
+            betas=(args.beta1, args.beta2),
+            weight_decay=args.weight_decay,
+        )
+    if args.opt == "SFAdamW":
+        return schedulefree.AdamWScheduleFree(
+            group_specs,
+            lr=args.lr,
+            betas=(args.beta1, args.beta2),
+            weight_decay=args.weight_decay,
+            warmup_steps=args.warmup_steps,
+        )
+    return torch.optim.SGD(
+        group_specs, lr=args.lr, momentum=0.9, weight_decay=args.weight_decay
+    )
+
+
+def build_scheduler(args, opt, group_specs):
+    if args.scheduler == "none":
+        return None
+
+    assert args.warmup_steps < args.iterations, "Warmup steps must be < iterations."
+    if args.scheduler in ["cos", "linear"]:
+        return torch.optim.lr_scheduler.OneCycleLR(
+            optimizer=opt,
+            max_lr=[group.get("lr", args.lr) for group in group_specs],
+            total_steps=args.iterations,
+            pct_start=args.warmup_steps / args.iterations,
+            anneal_strategy=args.scheduler,
+            cycle_momentum=False,
+            div_factor=1e2,
+            final_div_factor=0.1,
+        )
+    if args.scheduler == "cos_inf":
+        lambda_schedule = cos_inf_schedule(
+            n_iterations=args.iterations,
+            n_warmup=args.warmup_steps,
+            n_inf=args.cos_inf_steps,
+            div_factor=1e2,
+            final_div_factor=0.1,
+        )
+        return torch.optim.lr_scheduler.LambdaLR(opt, lambda_schedule)
+    if args.scheduler == "wsd":
+        lambda_schedule = wsd_schedule(
+            n_iterations=args.iterations,
+            n_warmup=args.warmup_steps,
+            fract_decay=args.wsd_fract_decay,
+            init_div_factor=1e2,
+            final_lr_factor=args.wsd_final_lr_scale,
+            decay_type=args.decay_type,
+        )
+        return torch.optim.lr_scheduler.LambdaLR(opt, lambda_schedule)
+    raise NotImplementedError(f"Unknown scheduler type: {args.scheduler}.")
+
+
+def resolve_parameter_groups(model, distributed_backend):
+    group_specs = distributed_backend.get_raw_model(model).get_parameter_group_specs()
+    param_name_mapping = {p_name: p for p_name, p in model.named_parameters()}
+    optimized_params_cnt = 0
+    for group in group_specs:
+        params = []
+        for p_name in group["params"]:
+            translated_p_names = distributed_backend.translate_model_parameter_name_for_node(
+                p_name
+            )
+            params += [param_name_mapping[p_name] for p_name in translated_p_names]
+        group["params"] = params
+        optimized_params_cnt += sum(p.numel() for p in group["params"])
+    return group_specs, optimized_params_cnt
+
+
+def log_parameter_counts(
+    model,
+    optimized_params_cnt,
+    distributed_backend,
+    *,
+    wandb_enabled: bool,
+) -> None:
+    raw_model = distributed_backend.get_raw_model(model)
+    params_cnt = raw_model.get_num_params()
+    nonemb_param_cnt = (
+        params_cnt
+        - raw_model.lm_head.weight.numel()
+        - raw_model.transformer.wte.weight.numel()
+    )
+    print("number of parameters: %.2fM" % (params_cnt / 1e6,))
+    print("number of optimized parameters: %.2fM" % (optimized_params_cnt / 1e6,))
+    print("number of non-embedding parameters: %.2fM" % (nonemb_param_cnt / 1e6,))
+    if wandb_enabled and distributed_backend.is_master_process():
+        wandb.log(
+            {
+                "parameters": params_cnt,
+                "optimized_parameters": optimized_params_cnt,
+                "non_embedding_parameters": nonemb_param_cnt,
+            }
+        )
+
+
+def resolve_auto_resume(args) -> None:
+    latest_ckpt_dir = Path(args.checkpoint_dir) / "latest"
+    if args.resume_from is not None or not (latest_ckpt_dir / "main.pt").exists():
+        return
+    if not str_to_bool(args.auto_resume):
+        raise ValueError(
+            f"The checkpoint dir {latest_ckpt_dir} already exists. "
+            "To resume training, set auto_resume=True. "
+            "Otherwise, specify a different experiment name. "
+        )
+    args.resume_from = str(latest_ckpt_dir)
+
+
+def init_wandb_run(args, exp_name: str, *, is_master: bool) -> None:
+    if not (is_master and args.wandb):
+        return
+    wandb.init(project=args.wandb_project, name=exp_name, config=vars(args))
+    wandb.define_metric("iter")
+    wandb.define_metric("train/*", step_metric="iter")
+    wandb.define_metric("val/*", step_metric="iter")
+    wandb.define_metric("final-val/*", step_metric="iter")
+    wandb.define_metric("final-train/*", step_metric="iter")
+    wandb.define_metric("final-regularization/*", step_metric="iter")
+    wandb.define_metric("regularization/*", step_metric="iter")
+    wandb.define_metric("measurements/*", step_metric="iter")
+    wandb.define_metric("winq/*", step_metric="iter")
+    wandb.define_metric("lr", step_metric="iter")
+    wandb.define_metric("iter_dt", step_metric="iter")
 
 
 def cos_inf_schedule(n_iterations, n_warmup, div_factor, final_div_factor, n_inf):

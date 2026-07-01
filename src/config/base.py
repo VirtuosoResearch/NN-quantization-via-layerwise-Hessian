@@ -4,6 +4,7 @@ from pathlib import Path
 
 from models.quantization import QUANTIZER_CLASSES
 
+from .layerwise import DEFAULT_LAYERWISE_TRACK_BATCHES
 from .model_sizes import MODEL_SIZE_PRESETS, apply_model_size_preset
 
 
@@ -71,12 +72,35 @@ def parse_args(base_parser, args, namespace):
         action="store_true",
         help="Log adjacent-step quantized weight transition metrics.",
     )
+    parser.add_argument(
+        "--measure-weight-stats",
+        action="store_true",
+        help=(
+            "With --measure-training, also log weight L2 norm, std, and kurtosis "
+            "for quantized layers."
+        ),
+    )
 
     # Checkpointing
     parser.add_argument("--results-base-folder", default="./exps", type=str)
     parser.add_argument("--permanent-ckpt-interval", default=2000, type=int)
     parser.add_argument("--latest-ckpt-interval", default=2000, type=int)
     parser.add_argument("--resume-from", default=None, type=str)
+    parser.add_argument(
+        "--resume-weights-only",
+        action="store_true",
+        help=(
+            "Load only model weights from --resume-from and restart optimizer, "
+            "scheduler, and iteration counter. Useful when starting QAT from an "
+            "FP32 pretrain checkpoint."
+        ),
+    )
+    parser.add_argument(
+        "--qat-start-iter",
+        default=0,
+        type=int,
+        help="Iteration counter to use with --resume-weights-only.",
+    )
     parser.add_argument("--resume-from-swa", default=None, type=str)
 
     parser.add_argument("--auto-resume", default=True)
@@ -322,6 +346,38 @@ def parse_args(base_parser, args, namespace):
             "--layerwise-bit-config is used when present."
         ),
     )
+    parser.add_argument(
+        "--layerwise-track-interval",
+        default=0,
+        type=int,
+        help=(
+            "Phase-1 drift logging: re-run two_point every N iters at eval time. "
+            "0 disables. Does not change bit config."
+        ),
+    )
+    parser.add_argument(
+        "--layerwise-track-batches",
+        default=DEFAULT_LAYERWISE_TRACK_BATCHES,
+        type=int,
+        help="Validation batches per module for --layerwise-track-interval.",
+    )
+    parser.add_argument(
+        "--layerwise-track-batch-step",
+        default=0,
+        type=int,
+        help=(
+            "Fixed val_reader step for every track snapshot (same batches over time)."
+        ),
+    )
+    parser.add_argument(
+        "--layerwise-track-reference-json",
+        default=None,
+        type=str,
+        help=(
+            "Optional analysis JSON for drift vs reference. "
+            "If omitted, iter-0 snapshot in layerwise_track/ is used."
+        ),
+    )
 
     parsed_args = parser.parse_args(args, namespace)
     apply_model_size_preset(parsed_args)
@@ -366,3 +422,62 @@ def _apply_bits_arg(quant_kwargs, quantizer_name, bits, raw_args, option):
 
 def _arg_is_set(args, option):
     return any(arg == option or arg.startswith(f"{option}=") for arg in args)
+
+
+def str_to_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() not in {"0", "false", "no", "off"}
+    return bool(value)
+
+
+def get_exp_name(args) -> str:
+    """Experiment name for checkpoints and wandb."""
+    nso_suffix = _get_nso_suffix(args)
+    if args.experiment_name is not None:
+        return f"{args.qat_baseline}_{args.experiment_name}{nso_suffix}"
+
+    exp_name = (
+        f"{args.dataset}_{args.qat_baseline}_{_get_model_size_name(args)}"
+        f"_{_get_quantization_name(args)}_{args.model}{nso_suffix}"
+    )
+    if args.wandb_run_prefix != "none":
+        exp_name = args.wandb_run_prefix + "_" + exp_name
+    return exp_name
+
+
+def configure_checkpointing(args, exp_name: str) -> None:
+    default_ckpt_dir = REPO_ROOT / "results" / "ckpts" / exp_name
+    args.checkpoint_dir = str(Path(getattr(args, "checkpoint_dir", default_ckpt_dir)))
+    if args.latest_ckpt_interval <= 0:
+        args.latest_ckpt_interval = max(
+            1, args.log_interval or args.eval_interval or 100
+        )
+
+
+def _uses_winq_noise(args) -> bool:
+    return (
+        args.qat_baseline == "winq"
+        and args.winq_noise_sigma != 0.0
+        and args.winq_noise_location != "none"
+    )
+
+
+def _get_nso_suffix(args) -> str:
+    if not _uses_winq_noise(args):
+        return ""
+    sigma = f"{args.winq_noise_sigma:g}".replace(".", "p").replace("-", "m")
+    return f"_nso{sigma}"
+
+
+def _get_model_size_name(args) -> str:
+    if args.model_size is not None:
+        return args.model_size
+    return f"custom_nlayers{args.n_layer}_nembd{args.n_embd}_nhead{args.n_head}"
+
+
+def _get_quantization_name(args) -> str:
+    w_bits = 16 if args.w_quant == "NoQuantizer" else args.w_bits
+    a_bits = 16 if args.a_quant == "NoQuantizer" else args.a_bits
+    return f"W{w_bits}A{a_bits}"

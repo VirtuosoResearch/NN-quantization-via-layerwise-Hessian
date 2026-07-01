@@ -7,7 +7,6 @@ from huggingface_hub import snapshot_download
 import torch
 from torch import nn
 import torch.nn.functional as F
-from fast_hadamard_transform import hadamard_transform
 from transformers import AutoTokenizer
 from lm_eval.api.model import LM
 from lm_eval import evaluator
@@ -199,6 +198,8 @@ class PseudoLoader:
 
 
 def quantize_pack_hadamard_dense(x: torch.Tensor, quantizer: HadamardTrustQuantizer):
+    from fast_hadamard_transform import hadamard_transform
+
     assert quantizer.centered
     x_had = hadamard_transform(x.reshape(-1, 128), scale=2 ** (-7 / 2)).reshape(x.shape)
 

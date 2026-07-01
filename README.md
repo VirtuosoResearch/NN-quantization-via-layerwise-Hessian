@@ -7,12 +7,14 @@ Face LLaMA checkpoints, WinQ weight QAT linears, JSONL text packing, and the
 
 ```text
 src/algorithms/       shared CAGE correction and WinQ reinitialization
-src/analysis/         layerwise sensitivity analysis, DP allocation, bit config
+src/analysis/         layerwise library (analyze, allocate, bit_config, drift, track)
+src/runners/          layerwise CLI entrypoints (analysis, allocation, drift)
 src/main.py           QuEST-style small GPT/LLaMA training entrypoint
 src/checkpoint_spectrum.py  SLQ Fisher/Hessian spectrum for saved checkpoints
 src/large_main.py     Hugging Face large LLaMA QAT entrypoint
 src/models/           small-model QuEST models and quantizers
 src/large_qat/        large-model JSONL data, Trainer callback, HF adapters
+src/scripts/          shell wrappers, sbatch, plotting utilities
 ```
 
 ## Shared Algorithms
@@ -100,10 +102,96 @@ small-model `QuantizedLinear` weight module (for the 30M LLaMA preset this is
 
 The workflow has three stages and reuses the existing small-model QAT stack:
 
-1. **Analyze** module sensitivity with `src/analysis/layerwise_runner.py`.
-2. **Allocate** mixed precision with DP in `src/analysis/layerwise_allocate.py`.
+1. **Analyze** module sensitivity with `src/runners/layerwise_runner.py`.
+2. **Allocate** mixed precision with DP in `src/runners/allocate_runner.py`
+   (library code lives in `src/analysis/allocate.py`).
 3. **Train** with `src/main.py --layerwise-bit-config ...`, optionally combined
    with `--qat-baseline ste|cage|winq`.
+
+### Recommended: analyze from an FP32 checkpoint (not random init)
+
+Two-point scores are most meaningful after the model has left the random-init
+basin. The recommended pipeline is:
+
+```text
+random init → FP32 pretrain (200–500 iters) → layerwise analysis on checkpoint
+           → DP allocation → QAT from same checkpoint (--resume-weights-only)
+```
+
+Manual steps:
+
+**Stage 0: FP32 pretrain**
+
+```bash
+conda run -n qat python src/main.py \
+  --experiment-name fp32_pretrain_wiki_500 \
+  --qat-baseline ste \
+  --w-quant NoQuantizer --a-quant NoQuantizer \
+  --dtype float32 \
+  --model llama --model-size 30M \
+  --dataset wikitext --datasets-dir ./dataset \
+  --iterations 500 --eval-interval 500 \
+  --permanent-ckpt-interval 500 --latest-ckpt-interval 500 \
+  --auto-resume false \
+  --batch-size 32 --sequence-length 512 \
+  --seed 0 --data-seed 1337
+```
+
+Checkpoint: `results/ckpts/ste_fp32_pretrain_wiki_500/latest/main.pt`
+(`main.py` prefixes `--experiment-name` with `--qat-baseline`, here `ste_`.)
+
+**Stage 1: analysis on checkpoint**
+
+```bash
+conda run -n qat python src/runners/layerwise_runner.py \
+  --analysis-path small \
+  --metrics two_point,loss_damage \
+  --num-batches 4 \
+  --checkpoint results/ckpts/ste_fp32_pretrain_wiki_500/latest \
+  --out-json exps/layerwise/from_checkpoint/analysis_two_point.json \
+  --out-csv exps/layerwise/from_checkpoint/analysis_two_point.csv \
+  -- --model llama --model-size 30M \
+     --dataset wikitext \
+     --datasets-dir ./dataset \
+     --w-bits 4 --a-bits 4 \
+     --batch-size 32 --sequence-length 512 \
+     --seed 0 --data-seed 1337
+```
+
+**Stage 2: bit allocation**
+
+```bash
+conda run -n qat python src/runners/allocate_runner.py \
+  --analysis-json exps/layerwise/from_checkpoint/analysis_two_point.json \
+  --score two_point \
+  --target-avg-bits 4 \
+  --bits 2,3,4,6,8 \
+  --order omega_desc \
+  --out-bit-config exps/layerwise/from_checkpoint/bit_config_two_point.json \
+  --out-csv exps/layerwise/from_checkpoint/bit_config_two_point.csv
+```
+
+**Stage 3: QAT from FP32 checkpoint with layerwise bits**
+
+```bash
+conda run -n qat python src/main.py \
+  --experiment-name winq_lw_two_point_ckpt_w4 \
+  --qat-baseline winq \
+  --model llama --model-size 30M \
+  --dataset wikitext --datasets-dir ./dataset \
+  --w-bits 4 --a-bits 4 \
+  --batch-size 32 --acc-steps 4 --sequence-length 512 \
+  --iterations 1816 --eval-interval 500 \
+  --resume-from results/ckpts/ste_fp32_pretrain_wiki_500/latest \
+  --resume-weights-only --qat-start-iter 0 \
+  --auto-resume false \
+  --layerwise-bit-config exps/layerwise/from_checkpoint/bit_config_two_point.json \
+  --measure-training \
+  --seed 0 --data-seed 1337
+```
+
+`--resume-weights-only` loads FP32 weights but restarts optimizer/scheduler/RNG
+for the QAT phase.
 
 Analysis and allocation operate on the same module handles as CAGE/WinQ through
 `algorithms.adapters.iter_quantized_weight_handles()`. During training,
@@ -111,10 +199,10 @@ Analysis and allocation operate on the same module handles as CAGE/WinQ through
 starts. Checkpoints store weights only, so bit widths must be reapplied from the
 JSON config when evaluating checkpoints or running spectrum analysis.
 
-Supported analysis metrics include `quant_error`, `loss_damage`,
-`directional_hessian` / `directional_q`, `grad_dot_delta`, and
-`hutchinson_trace`. For the small 30M model, start with a small number of
-calibration batches to avoid GPU OOM:
+Supported analysis metrics are `two_point` (NSO-style two-point score, stored as
+`two_point_omega`) and `loss_damage` (ground-truth single-module loss delta).
+For the small 30M model, start with a small number of calibration batches to
+avoid GPU OOM:
 
 ```bash
 mkdir -p exps/layerwise/compare
@@ -123,12 +211,12 @@ mkdir -p exps/layerwise/compare
 **Stage 1: analysis**
 
 ```bash
-conda run -n qat python src/analysis/layerwise_runner.py \
+conda run -n qat python src/runners/layerwise_runner.py \
   --analysis-path small \
-  --metrics directional_hessian,grad_dot_delta,quant_error \
+  --metrics two_point,loss_damage \
   --num-batches 1 \
-  --out-json exps/layerwise/compare/analysis_hessian.json \
-  --out-csv exps/layerwise/compare/analysis_hessian.csv \
+  --out-json exps/layerwise/compare/analysis_two_point.json \
+  --out-csv exps/layerwise/compare/analysis_two_point.csv \
   -- --model llama --model-size 30M \
      --dataset wikitext \
      --datasets-dir ./dataset \
@@ -139,39 +227,28 @@ conda run -n qat python src/analysis/layerwise_runner.py \
 
 **Stage 2: bit allocation**
 
-Hessian-based allocation (`directional_q` score):
+Two-point allocation:
 
 ```bash
-conda run -n qat python src/analysis/layerwise_allocate.py \
-  --analysis-json exps/layerwise/compare/analysis_hessian.json \
-  --score directional_q \
+conda run -n qat python src/runners/allocate_runner.py \
+  --analysis-json exps/layerwise/compare/analysis_two_point.json \
+  --score two_point \
   --target-avg-bits 4 \
   --bits 2,3,4,6,8 \
   --order omega_desc \
-  --out-bit-config exps/layerwise/compare/bit_config_hessian.json \
-  --out-csv exps/layerwise/compare/bit_config_hessian.csv
+  --out-bit-config exps/layerwise/compare/bit_config_two_point.json \
+  --out-csv exps/layerwise/compare/bit_config_two_point.csv
 ```
 
-Quant-error-based allocation:
+Loss-damage allocation:
 
 ```bash
-conda run -n qat python src/analysis/layerwise_runner.py \
-  --analysis-path small \
-  --metrics quant_error \
-  --num-batches 1 \
-  --out-json exps/layerwise/compare/analysis_quant.json \
-  -- --model llama --model-size 30M \
-     --dataset wikitext \
-     --datasets-dir ./dataset \
-     --w-bits 4 --a-bits 4 \
-     --batch-size 2 --sequence-length 128
-
-conda run -n qat python src/analysis/layerwise_allocate.py \
-  --analysis-json exps/layerwise/compare/analysis_quant.json \
-  --score quant_delta_l2 \
+conda run -n qat python src/runners/allocate_runner.py \
+  --analysis-json exps/layerwise/compare/analysis_two_point.json \
+  --score loss_damage \
   --target-avg-bits 4 \
   --bits 2,3,4,6,8 \
-  --out-bit-config exps/layerwise/compare/bit_config_quant.json
+  --out-bit-config exps/layerwise/compare/bit_config_loss_damage.json
 ```
 
 **Stage 3: layerwise QAT training**
@@ -191,11 +268,11 @@ conda run -n qat python src/main.py \
   --seed 0 --data-seed 1337
 ```
 
-Layerwise Hessian allocation with WinQ:
+Layerwise two-point allocation with WinQ:
 
 ```bash
 conda run -n qat python src/main.py \
-  --experiment-name winq_lw_hessian_w4 \
+  --experiment-name winq_lw_two_point_w4 \
   --qat-baseline winq \
   --model llama --model-size 30M \
   --dataset wikitext \
@@ -203,9 +280,15 @@ conda run -n qat python src/main.py \
   --w-bits 4 --a-bits 4 \
   --batch-size 2 --acc-steps 4 --sequence-length 128 \
   --iterations 2000 --eval-interval 500 \
-  --layerwise-bit-config exps/layerwise/compare/bit_config_hessian.json \
+  --layerwise-bit-config exps/layerwise/compare/bit_config_two_point.json \
   --seed 0 --data-seed 1337
 ```
+
+Optional diagnostics (CLI lives under `src/runners/`):
+
+- `layerwise_correlate.py`: Spearman correlation of proxy metrics vs `loss_damage`
+- `layerwise_drift.py`: ranking drift across checkpoints or analysis JSON files
+- `plot_layerwise_track.py`: curves from in-training `layerwise_track/` snapshots
 
 Training flags:
 
@@ -264,10 +347,10 @@ The following paths are gitignored and should **not** be committed:
 - `__pycache__/` and `*.pyc`
 - local dataset caches
 
-Commit source under `src/analysis/`, integration changes in `src/main.py`,
-`src/config/base.py`, `src/checkpoint_spectrum.py`, and README updates. Keep
-large generated JSON/CSV, checkpoints, and plots local unless you intentionally
-add a small checked-in example elsewhere.
+Commit source under `src/analysis/`, `src/runners/`, integration changes in
+`src/main.py`, `src/config/base.py`, `src/checkpoint_spectrum.py`, and README
+updates. Keep large generated JSON/CSV, checkpoints, and plots local unless
+you intentionally add a small checked-in example elsewhere.
 
 ## Large Models
 

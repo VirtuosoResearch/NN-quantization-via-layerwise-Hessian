@@ -6,6 +6,7 @@ from typing import Callable, Mapping
 import torch
 
 from algorithms.adapters import iter_quantized_weight_handles
+from models.quantization.base_linear import OPTIMAL_GAUSSIAN_SCALES
 
 
 ModelMeasurement = Callable[[torch.nn.Module], float | Mapping[str, float]]
@@ -14,19 +15,12 @@ ModelMeasurement = Callable[[torch.nn.Module], float | Mapping[str, float]]
 MODEL_MEASUREMENTS: dict[str, ModelMeasurement] = {
     "grad_norm": lambda model: gradient_l2_norm(model),
     "q_weight_l2_distance": lambda model: quantized_weight_l2_distance_measurements(model),
+    "weight_l2_norm": lambda model: weight_l2_norm_measurements(model),
+    "weight_std": lambda model: weight_std_measurements(model),
+    "weight_kurtosis": lambda model: weight_kurtosis_measurements(model),
 }
-DEFAULT_MODEL_MEASUREMENTS = tuple(MODEL_MEASUREMENTS)
-OPTIMAL_GAUSSIAN_SCALES = {
-    1: 0.7978845587140913,
-    1.585: 1.2240089519030855,
-    2: 1.4935346200015913,
-    3: 2.051068354131873,
-    4: 2.513930578568423,
-    5: 2.9160938834961225,
-    6: 3.276597282593217,
-    7: 3.6010497188221655,
-    8: 3.884938678807525,
-}
+DEFAULT_MODEL_MEASUREMENTS = ("grad_norm", "q_weight_l2_distance")
+WEIGHT_DISTRIBUTION_MEASUREMENTS = ("weight_l2_norm", "weight_std", "weight_kurtosis")
 
 
 def measure_model(
@@ -131,6 +125,90 @@ def _global_l2_norm(norm_squares: list[torch.Tensor]) -> float:
     return total.sqrt().item()
 
 
+def _iter_quantized_weight_tensors(
+    model: torch.nn.Module,
+) -> list[tuple[str, torch.Tensor]]:
+    return [
+        (handle.name, handle.weight.detach().float())
+        for handle in iter_quantized_weight_handles(model)
+    ]
+
+
+@torch.no_grad()
+def weight_l2_norm_measurements(model: torch.nn.Module) -> dict[str, float]:
+    weights_by_layer = _iter_quantized_weight_tensors(model)
+    norm_squares = [
+        torch.linalg.vector_norm(weight).square()
+        for _, weight in weights_by_layer
+    ]
+    measurements = {"weight_l2_norm": _global_l2_norm(norm_squares)}
+    measurements.update(
+        {
+            f"weight_l2_norm_by_layer/{_layer_measurement_name(name, idx)}": norm.sqrt().item()
+            for idx, ((name, _), norm) in enumerate(
+                zip(weights_by_layer, norm_squares)
+            )
+        }
+    )
+    return measurements
+
+
+@torch.no_grad()
+def weight_std_measurements(model: torch.nn.Module) -> dict[str, float]:
+    weights_by_layer = _iter_quantized_weight_tensors(model)
+    if not weights_by_layer:
+        return {"weight_std": 0.0}
+
+    layer_stds = [weight.std(unbiased=False).item() for _, weight in weights_by_layer]
+    global_std = torch.cat(
+        [weight.reshape(-1) for _, weight in weights_by_layer]
+    ).std(unbiased=False).item()
+    measurements = {"weight_std": global_std}
+    measurements.update(
+        {
+            f"weight_std_by_layer/{_layer_measurement_name(name, idx)}": layer_std
+            for idx, ((name, _), layer_std) in enumerate(
+                zip(weights_by_layer, layer_stds)
+            )
+        }
+    )
+    return measurements
+
+
+@torch.no_grad()
+def _excess_kurtosis(values: torch.Tensor) -> float:
+    centered = values - values.mean()
+    variance = centered.square().mean()
+    if variance.item() <= 0.0:
+        return 0.0
+    fourth_moment = centered.pow(4).mean()
+    return (fourth_moment / variance.square() - 3.0).item()
+
+
+@torch.no_grad()
+def weight_kurtosis_measurements(model: torch.nn.Module) -> dict[str, float]:
+    weights_by_layer = _iter_quantized_weight_tensors(model)
+    if not weights_by_layer:
+        return {"weight_kurtosis": 0.0}
+
+    layer_kurtoses = [
+        _excess_kurtosis(weight.reshape(-1)) for _, weight in weights_by_layer
+    ]
+    global_kurtosis = _excess_kurtosis(
+        torch.cat([weight.reshape(-1) for _, weight in weights_by_layer])
+    )
+    measurements = {"weight_kurtosis": global_kurtosis}
+    measurements.update(
+        {
+            f"weight_kurtosis_by_layer/{_layer_measurement_name(name, idx)}": layer_kurt
+            for idx, ((name, _), layer_kurt) in enumerate(
+                zip(weights_by_layer, layer_kurtoses)
+            )
+        }
+    )
+    return measurements
+
+
 @dataclass(frozen=True)
 class QuantizedWeightSnapshot:
     name: str
@@ -159,9 +237,14 @@ class TrainingMeasurements:
             interval = getattr(cfg, "log_interval", 0)
         if getattr(cfg, "measure_code_transitions", False):
             return CodeTransitionTrainingMeasurements(model=model, interval=interval)
+
+        names = DEFAULT_MODEL_MEASUREMENTS
+        if getattr(cfg, "measure_weight_stats", False):
+            names = names + WEIGHT_DISTRIBUTION_MEASUREMENTS
         return cls(
             model=model,
             interval=interval,
+            names=names,
         )
 
     def step(self, iteration: int) -> dict[str, float]:
@@ -192,10 +275,16 @@ class TrainingMeasurements:
         if not measurements:
             return ""
 
+        skip_suffixes = (
+            "/q_weight_l2_distance_by_layer/",
+            "/weight_l2_norm_by_layer/",
+            "/weight_std_by_layer/",
+            "/weight_kurtosis_by_layer/",
+        )
         values = " ".join(
             f"{name.rsplit('/', maxsplit=1)[-1]}={value:.2e}"
             for name, value in measurements.items()
-            if "/q_weight_l2_distance_by_layer/" not in name
+            if not any(suffix in name for suffix in skip_suffixes)
         )
         if not values:
             return ""

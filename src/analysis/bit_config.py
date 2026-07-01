@@ -1,12 +1,16 @@
+"""Apply per-module bit widths from allocation JSON during QAT."""
+
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, Iterable, Optional
+from typing import Dict, Optional
 
 import torch
 
 from algorithms.adapters import iter_quantized_weight_handles
+
+from .module_utils import get_module_bits, set_module_bits
 
 
 def load_bit_config(path: str) -> Dict:
@@ -38,7 +42,7 @@ def apply_layerwise_bit_config(
     for handle in iter_quantized_weight_handles(model):
         if handle.name not in requested:
             continue
-        _set_module_bits(handle.module, requested[handle.name])
+        set_module_bits(handle.module, requested[handle.name])
         seen.add(handle.name)
         applied += 1
 
@@ -54,35 +58,45 @@ def apply_layerwise_bit_config(
 def module_bits(model: torch.nn.Module) -> Dict[str, int]:
     out = {}
     for handle in iter_quantized_weight_handles(model):
-        bits = _get_module_bits(handle.module)
+        bits = get_module_bits(handle.module)
         if bits is not None:
             out[handle.name] = int(bits)
     return out
 
 
-def _get_module_bits(module: torch.nn.Module) -> Optional[int]:
-    if hasattr(module, "w_bits"):
-        return int(getattr(module, "w_bits"))
-    quantizer = getattr(module, "weight_quantizer", None)
-    if quantizer is not None and hasattr(quantizer, "bits"):
-        return int(getattr(quantizer, "bits"))
-    return None
+def load_layerwise_qat_order(args):
+    order_path = args.layerwise_qat_order or args.layerwise_bit_config
+    if not order_path:
+        return None
+
+    payload = load_bit_config(order_path)
+    order = payload.get("qat_order")
+    if order is None and "modules" in payload:
+        modules = payload["modules"]
+        if modules and all("qat_order_rank" in item for item in modules):
+            order = [
+                item["name"]
+                for item in sorted(modules, key=lambda item: int(item["qat_order_rank"]))
+            ]
+    if order is None:
+        return None
+    return [str(name) for name in order]
 
 
-def _set_module_bits(module: torch.nn.Module, bits: int) -> None:
-    if hasattr(module, "w_bits"):
-        module.w_bits = int(bits)
-    quantizer = getattr(module, "weight_quantizer", None)
-    if quantizer is not None and hasattr(quantizer, "bits"):
-        quantizer.bits = int(bits)
-        if hasattr(quantizer, "n_levels"):
-            quantizer.n_levels = 2 ** int(bits)
-        if hasattr(quantizer, "levels") and callable(
-            getattr(quantizer, "_compute_gaussian_levels", None)
-        ):
-            levels = quantizer._compute_gaussian_levels()
-            quantizer.levels = torch.as_tensor(
-                levels,
-                dtype=quantizer.levels.dtype,
-                device=quantizer.levels.device,
-            )
+def apply_layerwise_training_config(model, args) -> None:
+    if args.layerwise_bit_config is None and args.layerwise_qat_order is None:
+        args.layerwise_bit_summary = None
+        args.layerwise_qat_order_modules = None
+        return
+
+    args.layerwise_bit_summary = apply_layerwise_bit_config(
+        model,
+        args.layerwise_bit_config,
+        strict=args.layerwise_bit_config_strict,
+    )
+    args.layerwise_qat_order_modules = load_layerwise_qat_order(args)
+    if args.layerwise_qat_order_modules:
+        print(
+            "[layerwise] loaded QAT order for "
+            f"{len(args.layerwise_qat_order_modules)} modules"
+        )

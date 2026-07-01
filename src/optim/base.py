@@ -54,24 +54,35 @@ def train(
         type_ctx = nullcontext()
 
     if cfg.resume_from:
-        # This is a full resume including the model weights, optimizer, state
-        # dataloader state, random seed, etc. Not indended for fine tuning or
-        # other scenarios where some of these should change.
-        print(f"\nResuming Training From {cfg.resume_from}")
         ckpt_dir = Path(cfg.resume_from)
-        curr_iter, extra_state = load_checkpoint(
-            model,
-            opt,
-            scheduler,
-            ckpt_dir / "main.pt",
-            cfg.device,
-            load_extra_state=True,
-        )
-        if baseline_controller is not None:
-            baseline_controller.load_state_dict(
-                extra_state.get("baseline_controller", {})
+        ckpt_path = ckpt_dir / "main.pt"
+        if getattr(cfg, "resume_weights_only", False):
+            print(f"\nLoading model weights only from {ckpt_path}")
+            load_checkpoint(
+                model,
+                None,
+                None,
+                ckpt_path,
+                cfg.device,
+                load_extra_state=False,
             )
-        load_worker_state(ckpt_dir)
+            curr_iter = int(getattr(cfg, "qat_start_iter", 0))
+        else:
+            # Full resume including optimizer, scheduler, dataloader, and RNG state.
+            print(f"\nResuming Training From {cfg.resume_from}")
+            curr_iter, extra_state = load_checkpoint(
+                model,
+                opt,
+                scheduler,
+                ckpt_path,
+                cfg.device,
+                load_extra_state=True,
+            )
+            if baseline_controller is not None:
+                baseline_controller.load_state_dict(
+                    extra_state.get("baseline_controller", {})
+                )
+            load_worker_state(ckpt_dir)
     else:
         curr_iter = 0
 
@@ -119,7 +130,22 @@ def train(
     substep = curr_iter * cfg.acc_steps
     train_reader, val_reader = datareaders["train"], datareaders["val"]
     train_reader.set_step(substep)
-    stats = {"train_loss": [], "val_loss": [], "val_pp": [], "val_acc": []}
+    # NOTE: `stats` (persisted to summary.json) no longer has a "train_loss" key.
+    # It used to hold the noisy per-step training loss sampled at log_interval;
+    # it's replaced by "train_loss_eval"/"train_pp_eval", a proper eval-mode pass
+    # over train_reader taken at eval_interval (added alongside "ppl_gap" =
+    # val_perplexity - train_perplexity_eval, for tracking overfitting). The
+    # per-step wandb "train/loss" metric is unaffected. Update any code reading
+    # summary.json's "train_loss" key.
+    stats = {
+        "train_loss_eval": [],
+        "train_pp_eval": [],
+        "val_loss": [],
+        "val_pp": [],
+        "val_acc": [],
+        "ppl_gap": [],
+        "eval_iters": [],
+    }
     model.train()
     measurements = TrainingMeasurements.from_config(
         not_compiled_model, cfg, distributed_backend.is_master_process()
@@ -168,6 +194,27 @@ def train(
         ws = distributed_backend.get_world_size()
         tokens = ws * substep * cfg.sequence_length * cfg.batch_size
         epoch = tokens / train_reader.num_tokens
+        track_interval = int(getattr(cfg, "layerwise_track_interval", 0) or 0)
+        if (
+            track_interval > 0
+            and (
+                curr_iter % track_interval == 0
+                or curr_iter == cfg.iterations
+            )
+            and distributed_backend.is_master_process()
+        ):
+            from analysis.track import maybe_track_layerwise_at_eval
+
+            maybe_track_layerwise_at_eval(
+                curr_iter=curr_iter,
+                model=model,
+                val_reader=val_reader,
+                device=cfg.device,
+                cfg=cfg,
+                type_ctx=type_ctx,
+                exp_dir=Path(exp_dir),
+            )
+
         if (
             curr_iter % cfg.eval_interval == 0
             or curr_iter == cfg.iterations
@@ -177,6 +224,7 @@ def train(
                 curr_iter,
                 epoch,
                 model,
+                train_reader,
                 val_reader,
                 type_ctx,
                 distributed_backend,
@@ -184,6 +232,7 @@ def train(
                 opt,
                 stats=stats,
                 full_eval=(curr_iter in cfg.full_eval_at),
+                exp_dir=exp_dir,
             )
 
             if curr_iter > cfg.wa_interval and cfg.weight_average:
@@ -250,16 +299,13 @@ def train(
         curr_iter += 1
         if distributed_backend.is_master_process():
             pbar.update(1)
-            stats["train_loss"].append(
-                float(loss.detach().cpu().item() * cfg.acc_steps)
-            )
 
         if (
             cfg.log_interval
             and curr_iter % cfg.log_interval == 0
             and distributed_backend.is_master_process()  # Only log on master rank
         ):
-            train_loss = stats["train_loss"][-1]
+            train_loss = float(loss.detach().cpu().item() * cfg.acc_steps)
 
             current_lrs = [param_group["lr"] for param_group in opt.param_groups]
 
@@ -295,6 +341,7 @@ def eval_and_log(
     curr_iter,
     epoch,
     model,
+    train_reader,
     val_reader,
     type_ctx,
     distributed_backend,
@@ -302,6 +349,7 @@ def eval_and_log(
     opt,
     stats=None,
     full_eval=False,
+    exp_dir=None,
 ):
     if not distributed_backend.is_master_process():
         # Only evaluate and log on master rank
@@ -328,17 +376,34 @@ def eval_and_log(
         cfg=cfg,
     )
 
-    print(
-        f">Eval: Iter={curr_iter} ({epoch:0.3f} epochs) "
-        f"val_loss={val_loss:.3f} "
-        f"val_pp={val_perplexity:.3f} "
-        f"val_acc={val_acc:3f}"
+    train_reader.set_step(0)
+    _, train_loss_eval, train_perplexity_eval = eval(
+        model,
+        train_reader,
+        cfg.device,
+        max_num_batches=max_num_batches,
+        ctx=type_ctx,
+        cfg=cfg,
     )
+    ppl_gap = val_perplexity - train_perplexity_eval
 
     if stats is not None:
-        stats["val_loss"].append(float(val_loss))
-        stats["val_pp"].append(float(val_perplexity))
-        stats["val_acc"].append(float(val_acc))
+        stats["eval_iters"].append(curr_iter)
+        stats["train_loss_eval"].append(train_loss_eval)
+        stats["train_pp_eval"].append(train_perplexity_eval)
+        stats["val_loss"].append(val_loss)
+        stats["val_pp"].append(val_perplexity)
+        stats["val_acc"].append(val_acc)
+        stats["ppl_gap"].append(ppl_gap)
+
+    print(
+        f">Eval: Iter={curr_iter} ({epoch:0.3f} epochs) "
+        f"train_loss={train_loss_eval:.3f} train_pp={train_perplexity_eval:.3f} "
+        f"val_loss={val_loss:.3f} "
+        f"val_pp={val_perplexity:.3f} "
+        f"ppl_gap={ppl_gap:.3f} "
+        f"val_acc={val_acc:3f}"
+    )
 
     if cfg.wandb:
         if curr_iter == cfg.iterations or full_eval:
@@ -347,6 +412,9 @@ def eval_and_log(
                 "final-val/loss": val_loss,
                 "final-val/perplexity": val_perplexity,
                 "final-val/acc": val_acc,
+                "final-train/loss": train_loss_eval,
+                "final-train/perplexity": train_perplexity_eval,
+                "final-regularization/ppl_gap": ppl_gap,
             }
         else:
             logs = {
@@ -354,6 +422,9 @@ def eval_and_log(
                 "val/loss": val_loss,
                 "val/perplexity": val_perplexity,
                 "val/acc": val_acc,
+                "train/eval_loss": train_loss_eval,
+                "train/eval_perplexity": train_perplexity_eval,
+                "regularization/ppl_gap": ppl_gap,
             }
 
         wandb.log(logs)
@@ -371,4 +442,5 @@ def eval_and_log(
             text_table.add_data(curr_iter, val_perplexity, out_str)
             # why a copy? see github.com/wandb/wandb/issues/2981
             wandb.log({f"generated-text-{wandb.run.name}": copy.copy(text_table)})
+
     model.train()

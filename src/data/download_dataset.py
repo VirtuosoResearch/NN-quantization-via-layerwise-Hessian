@@ -200,14 +200,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def configure_hf_cache(cache_dir: Optional[Path]) -> None:
-    if cache_dir is None:
-        return
-    cache_dir = cache_dir.expanduser().resolve()
-    datasets_cache = cache_dir / "datasets"
-    os.environ["HF_HOME"] = str(cache_dir)
-    os.environ["HF_DATASETS_CACHE"] = str(datasets_cache)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    datasets_cache.mkdir(parents=True, exist_ok=True)
+    from data.utils import configure_hf_cache as _configure_hf_cache
+
+    _configure_hf_cache(cache_dir, verbose=cache_dir is not None)
 
 
 def selected_specs(dataset: str, include_large: bool) -> Iterable[DatasetSpec]:

@@ -1,8 +1,49 @@
+import os
 from pathlib import Path
 import numpy as np
-from typing import Dict
+from typing import Dict, Optional, Union
 import torch
 import torch.distributed as dist
+
+
+def configure_hf_cache(
+    args_or_dir: Union[object, str, Path, None],
+    *,
+    fallback_tmp: bool = False,
+    verbose: bool = True,
+) -> None:
+    """Set HF_HOME / HF_DATASETS_CACHE from args.hf_cache_dir or a path string."""
+
+    if args_or_dir is None:
+        return
+
+    if hasattr(args_or_dir, "hf_cache_dir"):
+        cache_dir = Path(args_or_dir.hf_cache_dir).expanduser().resolve()
+        args_obj = args_or_dir
+    else:
+        cache_dir = Path(args_or_dir).expanduser().resolve()
+        args_obj = None
+
+    datasets_cache = cache_dir / "datasets"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        datasets_cache.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        if not fallback_tmp:
+            raise
+        cache_dir = Path("/tmp/nn_quant_hf_cache")
+        datasets_cache = cache_dir / "datasets"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        datasets_cache.mkdir(parents=True, exist_ok=True)
+        if args_obj is not None:
+            args_obj.hf_cache_dir = str(cache_dir)
+        if verbose:
+            print(f"[hf_cache] default cache is not writable; using {cache_dir}")
+
+    os.environ["HF_HOME"] = str(cache_dir)
+    os.environ["HF_DATASETS_CACHE"] = str(datasets_cache)
+    if verbose:
+        print(f"Hugging Face cache: {cache_dir}")
 
 
 def get_dataset(args) -> Dict[str, np.ndarray]:
@@ -61,6 +102,32 @@ def get_dataset(args) -> Dict[str, np.ndarray]:
         return get_c4_data(args.datasets_dir, 128)
     else:
         raise NotImplementedError(f"Unknow dataset key '{args.dataset}'")
+
+
+def get_data_readers(args, verbose=True):
+    data_srcs = get_dataset(args)
+    train_reader = DataReader(
+        data_src=data_srcs["train"],
+        batch_size=args.batch_size,
+        sequence_length=args.sequence_length,
+        seed=args.data_seed,
+        with_replacement=False,
+        auto_shard=True,
+        keep_in_ram=args.data_in_ram,
+    )
+    val_reader = DataReader(
+        data_src=data_srcs["val"],
+        batch_size=args.batch_size,
+        sequence_length=args.sequence_length,
+        seed=args.data_seed,
+        with_replacement=False,
+        auto_shard=False,
+        keep_in_ram=args.data_in_ram,
+    )
+    if verbose:
+        print(f"Num training tokens: {train_reader.num_tokens}")
+        print(f"Num validation tokens: {val_reader.num_tokens}")
+    return {"train": train_reader, "val": val_reader}
 
 
 class DataReader:

@@ -6,7 +6,48 @@ import numpy as np
 from scipy import integrate
 from scipy.stats import norm
 
-from fast_hadamard_transform import hadamard_transform
+# NOTE(layerwise-analysis): the Hadamard quantizer classes used to build
+# `aux_matrix` as a class attribute at import time, hardcoded to device="cuda"
+# and importing fast_hadamard_transform unconditionally. That made `import
+# models` fail on any CPU-only host or one without fast_hadamard_transform
+# installed, which the layerwise analysis CLIs need to do. Behavior for
+# existing training runs is unchanged: the matrix is still built once, lazily
+# now, and cached per (device, dtype) instead of hardcoded to cuda/bfloat16.
+_HADAMARD_AUX_MATRIX_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _get_hadamard_transform():
+    try:
+        from fast_hadamard_transform import hadamard_transform
+    except ImportError as exc:
+        raise ImportError(
+            "Hadamard quantizers require fast-hadamard-transform. "
+            "Install it or use STEQuantizer instead."
+        ) from exc
+    return hadamard_transform
+
+
+def _build_hadamard_aux_matrix(
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    key = (device, dtype)
+    if key not in _HADAMARD_AUX_MATRIX_CACHE:
+        hadamard_transform = _get_hadamard_transform()
+        _HADAMARD_AUX_MATRIX_CACHE[key] = hadamard_transform(
+            torch.eye(128, dtype=dtype, device=device),
+            scale=2 ** (-7 / 2),
+        )
+    return _HADAMARD_AUX_MATRIX_CACHE[key]
+
+
+def _block_diag_hadamard_matrix(
+    feature_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    aux_matrix = _build_hadamard_aux_matrix(device, dtype)
+    return torch.block_diag(*[aux_matrix] * (feature_dim // 128))
 
 
 class BaseQuantizer(nn.Module):
@@ -99,10 +140,6 @@ class ClipQuantizer(STEQuantizer):
 
 
 class HalfHadamardClipQuantizer(STEQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4, centered=True, clip_scale: float = 1.0):
         super().__init__(bits, centered)
         self.matrix = None
@@ -110,8 +147,8 @@ class HalfHadamardClipQuantizer(STEQuantizer):
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -141,10 +178,6 @@ class HalfHadamardClipQuantizer(STEQuantizer):
 
 
 class HadamardClipQuantizer(STEQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4, centered=True, clip_scale: float = 1.0):
         super().__init__(bits, centered)
         self.matrix = None
@@ -152,8 +185,8 @@ class HadamardClipQuantizer(STEQuantizer):
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -185,10 +218,6 @@ class HadamardClipQuantizer(STEQuantizer):
 
 
 class HalfHadamardTrustQuantizer(STEQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4, trust=None):
         super().__init__(bits, True)
         self.matrix = None
@@ -198,8 +227,8 @@ class HalfHadamardTrustQuantizer(STEQuantizer):
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -242,18 +271,14 @@ class TrustQuantizer(STEQuantizer):
 
 
 class HadamardTrustQuantizer(TrustQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4, trust=None):
         super().__init__(bits, True, trust)
         self.matrix = None
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -354,18 +379,14 @@ class GaussianTrustQuantizer(GaussianSTEQuantizer):
 
 
 class HalfHadamardGaussianClipQuantizer(GaussianClipQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4):
         super().__init__(bits)
         self.matrix = None
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -386,18 +407,14 @@ class HalfHadamardGaussianClipQuantizer(GaussianClipQuantizer):
 
 
 class HadamardGaussianClipQuantizer(GaussianClipQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4):
         super().__init__(bits)
         self.matrix = None
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -419,18 +436,14 @@ class HadamardGaussianClipQuantizer(GaussianClipQuantizer):
 
 
 class HalfHadamardGaussianTrustQuantizer(GaussianTrustQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4, trust=None):
         super().__init__(bits, trust)
         self.matrix = None
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -450,18 +463,14 @@ class HalfHadamardGaussianTrustQuantizer(GaussianTrustQuantizer):
 
 
 class HadamardGaussianTrustQuantizer(GaussianTrustQuantizer):
-    aux_matrix = hadamard_transform(
-        torch.eye(128, dtype=torch.bfloat16, device="cuda"), scale=2 ** (-7 / 2)
-    )
-
     def __init__(self, bits=4, trust=None):
         super().__init__(bits, trust)
         self.matrix = None
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -788,8 +797,8 @@ class HalfHadamardFourEightTrustQuantizer(HadamardTrustQuantizer):
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix
@@ -827,8 +836,8 @@ class HadamardFourEightTrustQuantizer(HadamardTrustQuantizer):
 
     def forward(self, x):
         if self.matrix is None:
-            self.matrix = torch.block_diag(
-                *[self.aux_matrix.to(x.device).to(x.dtype)] * (x.shape[-1] // 128),
+            self.matrix = _block_diag_hadamard_matrix(
+                x.shape[-1], x.device, x.dtype
             )
 
         x_had = x @ self.matrix

@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from algorithms.adapters import configure_small_model_winq_noise
-from analysis.layerwise_bit_config import apply_layerwise_bit_config
+from analysis.bit_config import apply_layerwise_bit_config
 from data.utils import DataReader, get_dataset
 from models.quantization import SLQ
 from models.utils import get_model

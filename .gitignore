@@ -5,3 +5,5 @@ results/
 design/
 wandb/
 tests/
+.DS_Store
+.cursor/
