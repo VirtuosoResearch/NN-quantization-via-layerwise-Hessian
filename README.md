@@ -14,8 +14,39 @@ src/checkpoint_spectrum.py  SLQ Fisher/Hessian spectrum for saved checkpoints
 src/large_main.py     Hugging Face large LLaMA QAT entrypoint
 src/models/           small-model QuEST models and quantizers
 src/large_qat/        large-model JSONL data, Trainer callback, HF adapters
-src/scripts/          shell wrappers, sbatch, plotting utilities
+src/scripts/          shell wrappers, plotting utilities
 ```
+
+## Research Lines
+
+This repo contains two related but distinct research threads. Both share the
+same codebase; nothing is deleted — use this map to find what matters for your
+question.
+
+### Line 1: Layerwise sensitivity for bit allocation (archived)
+
+Explored using `two_point_omega` as a per-module sensitivity score for
+mixed-precision bit allocation (DP in `src/analysis/allocate.py`, configs via
+`src/runners/allocate_runner.py`).
+
+**Conclusion:** static sensitivity at early QAT checkpoints is unreliable for
+allocating bits — curvature structure shifts during training. The DP allocator
+remains a reusable utility; the negative result is part of the record.
+
+**Key paths:** `src/analysis/` (incl. `sensitivity.two_point_breakdown`),
+`src/runners/layerwise_runner.py`, `src/runners/allocate_runner.py`
+
+### Line 2: NSO-QAT regularization (active)
+
+Embeds the NSO minus-direction branch `f(2W - Q(W))` as an auxiliary training
+loss alongside standard QAT (`--nso-lambda`). Empirically validated on LLaMA 30M
++ WikiText (multi-seed; e.g. ~−0.6 PPL vs STE uniform at λ=0.005).
+
+**Key paths:** `src/optim/nso_aux.py`, `src/optim/base.py`, `src/config/base.py`
+(`--nso-lambda`)
+
+**Git branch:** develop on `nso-qat` (cut from `layerwise-analysis`). Keep
+`layerwise-analysis` as the historical home for bit-allocation experiments.
 
 ## Shared Algorithms
 
@@ -72,6 +103,56 @@ conda run -n qat python src/main.py \
   --a-bits 4
 ```
 
+### NSO-QAT (STE + auxiliary loss) — Line 2 (active)
+
+Layerwise analysis uses a two-point score around the quantized weights `Q(W)`.
+NSO-QAT adds the symmetric branch `f(2W - Q(W))` as an auxiliary loss during
+training (implementation in `src/optim/nso_aux.py`):
+
+```text
+L_total = L_CE(Q(W)) + lambda * f(2W - Q(W))
+```
+
+Both terms backpropagate via STE: `d/dW Q(W) ≈ I`. The minus-branch gradient is
+therefore `grad_W f(2W - Q(W))` — the gradient of `f` evaluated at the perturbed
+point `(2W - Q(W))`, with the same STE identity through `Q(W)`.
+
+`--nso-lambda 0` (default) disables the aux term. Start with `0.005`–`0.02`.
+Combine with any `--qat-baseline` (`ste`, `cage`, …).
+
+Example: STE uniform W4 from an FP32 checkpoint (seed 0):
+
+```bash
+conda run -n qat python src/main.py \
+  --experiment-name uniform_nso0p005_w4_1ep_bs16 \
+  --results-base-folder exps/seed0 \
+  --qat-baseline ste \
+  --nso-lambda 0.005 \
+  --model llama --model-size 30M \
+  --dataset wikitext --datasets-dir ./dataset \
+  --w-bits 4 --a-bits 4 \
+  --batch-size 16 --acc-steps 8 --sequence-length 512 \
+  --iterations 1816 --eval-interval 500 \
+  --resume-from results/ckpts/ste_fp32_pretrain_wiki_500_seed0/latest \
+  --resume-weights-only --qat-start-iter 0 --auto-resume false \
+  --measure-training \
+  --seed 0 --data-seed 1337
+```
+
+Optional: `--nso-layerwise-lambda` scales `nso_lambda` per module using
+`two_point_omega` from `--layerwise-bit-config` (requires omega values in JSON).
+
+Multi-seed convention (model init / data shuffle):
+
+| Seed | `--data-seed` |
+| --- | --- |
+| 0 | 1337 |
+| 1 | 7331 |
+| 2 | 8342 |
+
+Checkpoints: `results/ckpts/ste_fp32_pretrain_wiki_500_seed{N}/latest/main.pt`.
+Metrics: `exps/seed{N}/{qat_baseline}_{experiment_name}/summary.json`.
+
 For CAGE:
 
 ```bash
@@ -93,7 +174,7 @@ conda run -n qat python src/main.py \
   --a-bits 4
 ```
 
-## Layerwise Analysis (Small Models)
+## Layerwise Analysis (Small Models) — Line 1 (archived)
 
 Layerwise analysis assigns **per-module weight bit widths** to quantized linear
 layers instead of using one uniform bit width everywhere. The basic unit is each
@@ -199,10 +280,20 @@ Analysis and allocation operate on the same module handles as CAGE/WinQ through
 starts. Checkpoints store weights only, so bit widths must be reapplied from the
 JSON config when evaluating checkpoints or running spectrum analysis.
 
-Supported analysis metrics are `two_point` (NSO-style two-point score, stored as
+Supported analysis metrics are `two_point` (quantization asymmetry score:
+measures loss response along the minus-quantization direction `f(2W - Q(W))`;
+under per-channel dynamic-scale quantization the plus branch degrades to
+re-quantization because `Q(Q(W)) ≈ Q(W)`, so the score approximates a one-sided
+damage estimate rather than a symmetric second-order curvature term; stored as
 `two_point_omega`) and `loss_damage` (ground-truth single-module loss delta).
-For the small 30M model, start with a small number of calibration batches to
-avoid GPU OOM:
+`sensitivity.two_point_breakdown()` additionally records per-direction shifts
+(`plus_shift`, `minus_shift`) around `Q(W)` for theoretical asymmetry analysis
+(no extra training run required once you have a calibrated model).
+
+For meaningful sensitivity scores use `--num-batches 16` or higher on the 30M
+model. Lower values increase variance and spurious negative scores (e.g. ~50%
+negative at `--num-batches 2`). Use `--num-batches 1` only for smoke tests; reduce
+`--batch-size` / `--sequence-length` if GPU OOM:
 
 ```bash
 mkdir -p exps/layerwise/compare
@@ -214,7 +305,7 @@ mkdir -p exps/layerwise/compare
 conda run -n qat python src/runners/layerwise_runner.py \
   --analysis-path small \
   --metrics two_point,loss_damage \
-  --num-batches 1 \
+  --num-batches 16 \
   --out-json exps/layerwise/compare/analysis_two_point.json \
   --out-csv exps/layerwise/compare/analysis_two_point.csv \
   -- --model llama --model-size 30M \
@@ -224,6 +315,8 @@ conda run -n qat python src/runners/layerwise_runner.py \
      --batch-size 2 --sequence-length 128 \
      --seed 0 --data-seed 1337
 ```
+
+For a quick OOM smoke test only, use `--num-batches 1` (scores will not be reliable).
 
 **Stage 2: bit allocation**
 
@@ -343,14 +436,54 @@ The following paths are gitignored and should **not** be committed:
 
 - `exps/` experiment logs and generated analysis outputs
 - `results/` checkpoints and spectrum artifacts
+- `logs/` cluster job logs
+- `src/scripts/sbatch/run_ste_*.sbatch`, `submit_nso_experiments.sh` (local Explorer entrypoints)
 - `wandb/` run logs
 - `__pycache__/` and `*.pyc`
 - local dataset caches
 
-Commit source under `src/analysis/`, `src/runners/`, integration changes in
-`src/main.py`, `src/config/base.py`, `src/checkpoint_spectrum.py`, and README
-updates. Keep large generated JSON/CSV, checkpoints, and plots local unless
-you intentionally add a small checked-in example elsewhere.
+Commit source under `src/analysis/`, `src/runners/`, `src/optim/nso_aux.py`,
+integration changes in `src/main.py`, `src/config/base.py`,
+`src/checkpoint_spectrum.py`, and README updates. Keep large generated JSON/CSV,
+checkpoints, and plots local unless you intentionally add a small checked-in
+example elsewhere.
+
+### Push to GitHub
+
+**NSO-QAT work (active):** branch `nso-qat`
+
+```bash
+cd /path/to/NN-quantization-via-layerwise-Hessian
+
+git checkout nso-qat
+git status
+
+git add README.md .gitignore \
+  src/analysis/sensitivity.py \
+  src/config/base.py \
+  src/optim/base.py src/optim/utils.py src/optim/nso_aux.py \
+  src/runners/allocate_runner.py
+
+git commit -m "$(cat <<'EOF'
+Add NSO-QAT aux loss and research-line README.
+
+Wire nso-lambda into STE/CAGE QAT; document two_point metric semantics and multi-seed workflow.
+EOF
+)"
+
+git push -u origin nso-qat
+```
+
+**Bit-allocation experiments (archived):** branch `layerwise-analysis` — push
+only when adding or fixing Line 1 tooling; do not mix NSO-QAT commits there.
+
+```bash
+git checkout layerwise-analysis
+git push origin layerwise-analysis
+```
+
+After pushing, open a PR on GitHub (`nso-qat` → `master` when ready). Pull
+before new work: `git pull origin nso-qat`.
 
 ## Large Models
 

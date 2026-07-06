@@ -309,6 +309,26 @@ def parse_args(base_parser, args, namespace):
         default="quest",
         choices=["ste", "quest", "cage", "winq"],
     )
+    parser.add_argument(
+        "--nso-lambda",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight for NSO auxiliary loss f(2W - Q(W)). "
+            "0.0 disables the aux loss (standard QAT). "
+            "Recommended starting range: 0.01 to 0.1."
+        ),
+    )
+    parser.add_argument(
+        "--nso-layerwise-lambda",
+        action="store_true",
+        default=False,
+        help=(
+            "If set, scale nso_lambda per layer by normalized two_point_omega. "
+            "Requires --layerwise-bit-config with omega values. "
+            "Falls back to uniform nso_lambda if omega not available."
+        ),
+    )
     parser.add_argument("--cage-lambda", default=0.1, type=float)
     parser.add_argument("--cage-silence-ratio", default=0.9, type=float)
     parser.add_argument(

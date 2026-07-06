@@ -151,6 +151,21 @@ def train(
         not_compiled_model, cfg, distributed_backend.is_master_process()
     )
 
+    nso_lambda = float(getattr(cfg, "nso_lambda", 0.0))
+    use_nso_aux = nso_lambda > 0.0 and cfg.qat_baseline == "ste"
+    nso_layer_lambdas = None
+    if use_nso_aux and getattr(cfg, "nso_layerwise_lambda", False):
+        from optim.nso_aux import load_layer_lambdas_from_cfg
+
+        nso_layer_lambdas = load_layer_lambdas_from_cfg(model, cfg)
+        if distributed_backend.is_master_process():
+            print(
+                "[nso-qat] layerwise lambda enabled for "
+                f"{sum(1 for v in nso_layer_lambdas.values() if v > 0)} layers"
+            )
+    elif use_nso_aux and distributed_backend.is_master_process():
+        print(f"[nso-qat] uniform auxiliary loss with lambda={nso_lambda:g}")
+
     # Initialize the progress bar
     if distributed_backend.is_master_process():
         pbar = tqdm(total=cfg.iterations, desc="Training Progress", position=curr_iter)
@@ -264,6 +279,7 @@ def train(
 
         # Train model
         t_start = time.perf_counter_ns()
+        aux_loss_value = None
         for microstep_idx in range(cfg.acc_steps):  # gradient accumulation
             x, y = get_batch(train_reader, device=cfg.device)
             with type_ctx:
@@ -275,7 +291,30 @@ def train(
                     outputs = model(x, targets=y)
 
             loss = outputs["loss"] / cfg.acc_steps
-            loss.backward()
+            if use_nso_aux:
+                from optim.nso_aux import (
+                    compute_nso_aux_loss,
+                    compute_nso_aux_loss_layerwise,
+                )
+
+                if nso_layer_lambdas is not None:
+                    aux_loss = compute_nso_aux_loss_layerwise(
+                        model,
+                        x,
+                        y,
+                        type_ctx,
+                        nso_layer_lambdas,
+                        acc_steps=cfg.acc_steps,
+                    )
+                    aux_loss_value = aux_loss
+                    loss.backward()
+                else:
+                    aux_loss = compute_nso_aux_loss(model, x, y, type_ctx)
+                    aux_loss_scaled = nso_lambda * aux_loss / cfg.acc_steps
+                    aux_loss_value = aux_loss.detach()
+                    (loss + aux_loss_scaled).backward()
+            else:
+                loss.backward()
             substep += 1
 
         measurement_stats = measurements.step(curr_iter + 1)
@@ -306,28 +345,43 @@ def train(
             and distributed_backend.is_master_process()  # Only log on master rank
         ):
             train_loss = float(loss.detach().cpu().item() * cfg.acc_steps)
-
             current_lrs = [param_group["lr"] for param_group in opt.param_groups]
+            log_payload = {
+                "iter": curr_iter,
+                "train/loss": train_loss,
+                "train/perplexity": 2.71828**train_loss,
+                "lr": current_lrs[0],
+                "iter_dt": dt,
+                **baseline_stats,
+                **measurement_stats,
+            }
+            nso_log = ""
+            if aux_loss_value is not None:
+                aux_loss_scalar = float(aux_loss_value.cpu().item())
+                if nso_layer_lambdas is not None:
+                    aux_contrib = aux_loss_scalar / cfg.acc_steps
+                    total_loss = train_loss + aux_contrib
+                else:
+                    aux_contrib = nso_lambda * aux_loss_scalar
+                    total_loss = train_loss + aux_contrib
+                nso_log = (
+                    f" nso_aux={aux_loss_scalar:.3f}"
+                    f" nso_contrib={aux_contrib:.3f}"
+                    f" total_loss={total_loss:.3f}"
+                )
+                log_payload["train/nso_aux_loss"] = aux_loss_scalar
+                log_payload["train/nso_aux_contrib"] = aux_contrib
+                log_payload["train/total_loss"] = total_loss
 
             print(
                 f"Train: Iter={curr_iter} ({epoch:0.3f} epochs) "
-                f"train_loss={train_loss:.3f} iter_dt={dt:.2e}s "
+                f"train_loss={train_loss:.3f}{nso_log} iter_dt={dt:.2e}s "
                 f"lr={current_lrs[0]:.2e}"
                 f"{measurements.format_log(measurement_stats)}"
             )
 
             if cfg.wandb:
-                wandb.log(
-                    {
-                        "iter": curr_iter,
-                        "train/loss": train_loss,
-                        "train/perplexity": 2.71828**train_loss,
-                        "lr": current_lrs[0],
-                        "iter_dt": dt,
-                        **baseline_stats,
-                        **measurement_stats,
-                    }
-                )
+                wandb.log(log_payload)
     return stats
 
 

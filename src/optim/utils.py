@@ -2,7 +2,6 @@ from pathlib import Path
 import random
 import os
 import numpy as np
-import schedulefree
 import torch
 import torch.nn.functional as F
 from contextlib import nullcontext
@@ -35,6 +34,8 @@ def build_optimizer(args, group_specs):
             weight_decay=args.weight_decay,
         )
     if args.opt == "SFAdamW":
+        import schedulefree
+
         return schedulefree.AdamWScheduleFree(
             group_specs,
             lr=args.lr,

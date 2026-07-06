@@ -3,6 +3,9 @@ __pycache__/
 exps/
 results/
 design/
+logs/
+src/scripts/sbatch/run_ste_*.sbatch
+src/scripts/sbatch/submit_nso_experiments.sh
 wandb/
 tests/
 .DS_Store
