@@ -182,6 +182,7 @@ def train(
                 distributed_backend,
                 cfg,
                 opt,
+                stats=stats,
                 full_eval=(curr_iter in cfg.full_eval_at),
             )
 
@@ -249,13 +250,16 @@ def train(
         curr_iter += 1
         if distributed_backend.is_master_process():
             pbar.update(1)
+            stats["train_loss"].append(
+                float(loss.detach().cpu().item() * cfg.acc_steps)
+            )
 
         if (
             cfg.log_interval
             and curr_iter % cfg.log_interval == 0
             and distributed_backend.is_master_process()  # Only log on master rank
         ):
-            train_loss = loss.detach().cpu().item() * cfg.acc_steps
+            train_loss = stats["train_loss"][-1]
 
             current_lrs = [param_group["lr"] for param_group in opt.param_groups]
 
@@ -296,6 +300,7 @@ def eval_and_log(
     distributed_backend,
     cfg,
     opt,
+    stats=None,
     full_eval=False,
 ):
     if not distributed_backend.is_master_process():
@@ -329,6 +334,11 @@ def eval_and_log(
         f"val_pp={val_perplexity:.3f} "
         f"val_acc={val_acc:3f}"
     )
+
+    if stats is not None:
+        stats["val_loss"].append(float(val_loss))
+        stats["val_pp"].append(float(val_perplexity))
+        stats["val_acc"].append(float(val_acc))
 
     if cfg.wandb:
         if curr_iter == cfg.iterations or full_eval:

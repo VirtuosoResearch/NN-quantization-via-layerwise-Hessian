@@ -10,6 +10,7 @@ import torch
 import wandb
 
 import config
+from analysis.layerwise_bit_config import apply_layerwise_bit_config, load_bit_config
 from data.utils import DataReader, get_dataset
 import distributed
 from models.utils import get_model
@@ -64,6 +65,7 @@ def main(args):
     datareaders = get_data_readers(args)
 
     model = get_model(args).to(args.device)
+    apply_layerwise_training_config(model, args)
     # TODO: take care of initializing the model if args.use_pretrained != 'none'
     print(f"\nModel:\n{model}")
 
@@ -217,6 +219,44 @@ def configure_checkpointing(args, exp_name):
         args.latest_ckpt_interval = max(
             1, args.log_interval or args.eval_interval or 100
         )
+
+
+def apply_layerwise_training_config(model, args):
+    if args.layerwise_bit_config is None and args.layerwise_qat_order is None:
+        args.layerwise_bit_summary = None
+        args.layerwise_qat_order_modules = None
+        return
+
+    args.layerwise_bit_summary = apply_layerwise_bit_config(
+        model,
+        args.layerwise_bit_config,
+        strict=args.layerwise_bit_config_strict,
+    )
+    args.layerwise_qat_order_modules = load_layerwise_qat_order(args)
+    if args.layerwise_qat_order_modules:
+        print(
+            "[layerwise] loaded QAT order for "
+            f"{len(args.layerwise_qat_order_modules)} modules"
+        )
+
+
+def load_layerwise_qat_order(args):
+    order_path = args.layerwise_qat_order or args.layerwise_bit_config
+    if not order_path:
+        return None
+
+    payload = load_bit_config(order_path)
+    order = payload.get("qat_order")
+    if order is None and "modules" in payload:
+        modules = payload["modules"]
+        if modules and all("qat_order_rank" in item for item in modules):
+            order = [
+                item["name"]
+                for item in sorted(modules, key=lambda item: int(item["qat_order_rank"]))
+            ]
+    if order is None:
+        return None
+    return [str(name) for name in order]
 
 
 def str_to_bool(value):
