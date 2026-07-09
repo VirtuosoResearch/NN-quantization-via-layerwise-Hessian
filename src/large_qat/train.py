@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import json
 import math
+import os
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
 import transformers
 from transformers import Trainer, default_data_collator
+from transformers.trainer_utils import get_last_checkpoint
 
 from .args import parse_large_args
 from .callbacks import SharedQATAlgorithmCallback
-from .data import JsonBlockDataset, load_jsonl_splits
-from .models import quantize_llama_linears
+from .data import load_lm_datasets
+from .models import quantize_lm_projection_linears
 
 
 def _configure_winq_config(config, model_args, training_args) -> None:
@@ -52,27 +56,43 @@ def _initialize_weight_clip_values(model, w_bits: int) -> None:
         clip_value.copy_(scale)
 
 
-def _load_datasets(data_args, training_args, tokenizer):
-    train_records, eval_records = load_jsonl_splits(
-        data_args.train_jsonl,
-        data_args.eval_jsonl,
-        eval_holdout_records=data_args.eval_holdout_records,
-    )
-    train_dataset = JsonBlockDataset(
-        train_records,
-        tokenizer,
-        block_size=training_args.model_max_length,
-    )
-    eval_dataset = JsonBlockDataset(
-        eval_records,
-        tokenizer,
-        block_size=min(training_args.model_max_length, 1024),
-    )
-    return train_dataset, eval_dataset
+def _resolve_resume_checkpoint(training_args):
+    if training_args.resume_from_checkpoint_path:
+        return training_args.resume_from_checkpoint_path
+    if not training_args.auto_resume:
+        return None
+    if not Path(training_args.output_dir).exists():
+        return None
+    return get_last_checkpoint(training_args.output_dir)
+
+
+def _save_run_config(model_args, data_args, training_args) -> None:
+    output_dir = Path(training_args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    run_config = {
+        "model_args": asdict(model_args),
+        "data_args": asdict(data_args),
+        "training_args": training_args.to_dict(),
+    }
+    with (output_dir / "large_run_config.json").open("w", encoding="utf-8") as handle:
+        json.dump(run_config, handle, indent=2, default=str)
+
+
+def _configure_wandb(training_args) -> None:
+    report_to = training_args.report_to
+    if report_to is None:
+        reports = set()
+    elif isinstance(report_to, str):
+        reports = {item.strip().lower() for item in report_to.split(",")}
+    else:
+        reports = {str(item).lower() for item in report_to}
+    if "wandb" in reports and training_args.wandb_project:
+        os.environ["WANDB_PROJECT"] = training_args.wandb_project
 
 
 def main():
     model_args, data_args, training_args = parse_large_args()
+    _configure_wandb(training_args)
     dtype = torch.bfloat16 if training_args.bf16 else torch.float32
 
     config = transformers.AutoConfig.from_pretrained(model_args.input_model_name_or_path)
@@ -84,7 +104,7 @@ def main():
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
     )
-    quantize_llama_linears(model, model_args.w_bits, config)
+    quantize_lm_projection_linears(model, model_args.w_bits, config)
     if model_args.share_embedding:
         model.tie_weights()
     if not model_args.contain_weight_clip_val:
@@ -99,20 +119,32 @@ def main():
         add_bos_token=model_args.add_bos_token,
         add_eos_token=model_args.add_eos_token,
     )
-    train_dataset, eval_dataset = _load_datasets(data_args, training_args, tokenizer)
+    train_dataset, eval_dataset = load_lm_datasets(data_args, training_args, tokenizer)
 
-    trainer = Trainer(
-        model=model,
-        tokenizer=tokenizer,
-        args=training_args,
-        train_dataset=train_dataset if training_args.do_train else None,
-        eval_dataset=eval_dataset if training_args.do_eval else None,
-        data_collator=default_data_collator,
-        callbacks=[SharedQATAlgorithmCallback(training_args)],
-    )
+    callbacks = []
+    if training_args.qat_baseline in {"winq", "cage"}:
+        callbacks.append(SharedQATAlgorithmCallback(training_args))
+
+    trainer_kwargs = {
+        "model": model,
+        "args": training_args,
+        "train_dataset": train_dataset if training_args.do_train else None,
+        "eval_dataset": eval_dataset if training_args.do_eval else None,
+        "data_collator": default_data_collator,
+        "callbacks": callbacks,
+    }
+    try:
+        trainer = Trainer(**trainer_kwargs, processing_class=tokenizer)
+    except TypeError as exc:
+        if "processing_class" not in str(exc):
+            raise
+        trainer = Trainer(**trainer_kwargs, tokenizer=tokenizer)
+    if trainer.is_world_process_zero():
+        _save_run_config(model_args, data_args, training_args)
 
     if training_args.do_train:
-        trainer.train()
+        resume_from_checkpoint = _resolve_resume_checkpoint(training_args)
+        trainer.train(resume_from_checkpoint=resume_from_checkpoint)
         trainer.save_state()
         trainer.save_model(model_args.output_model_dir or training_args.output_dir)
 

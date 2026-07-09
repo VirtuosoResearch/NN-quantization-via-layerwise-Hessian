@@ -25,6 +25,12 @@ class SharedQATAlgorithmCallback(TrainerCallback):
             total_steps=max(1, state.max_steps),
             configure_small_noise=False,
         )
+        self.controller.load_state_dict(
+            {
+                "cage": {"step_count": state.global_step},
+                "winq": {"step_count": state.global_step},
+            }
+        )
 
     def on_step_end(self, args, state, control, **kwargs):
         if self.controller is not None:

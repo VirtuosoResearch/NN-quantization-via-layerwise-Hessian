@@ -1,0 +1,38 @@
+cd /work/neu/p2026_0084_neu/NN-quantization-via-layerwise-Hessian
+
+python src/large_main.py \
+  --model_preset qwen-3-0.6b \
+  --dataset_name HuggingFaceFW/fineweb-edu \
+  --dataset_split train \
+  --dataset_text_field text \
+  --streaming True \
+  --train_tokens 2048 \
+  --max_steps 1 \
+  --output_dir ./tmp/smoke-qwen-0.6b \
+  --output_model_dir ./tmp/smoke-qwen-0.6b/final \
+  --do_train True \
+  --do_eval False \
+  --bf16 True \
+  --fp16 False \
+  --model_max_length 512 \
+  --per_device_train_batch_size 1 \
+  --per_device_eval_batch_size 1 \
+  --gradient_accumulation_steps 1 \
+  --learning_rate 2e-5 \
+  --weight_decay 0.0 \
+  --warmup_ratio 0.0 \
+  --lr_scheduler_type cosine \
+  --logging_steps 1 \
+  --report_to none \
+  --save_strategy no \
+  --auto_resume False \
+  --tf32 False \
+  --gradient_checkpointing False \
+  --share_embedding True \
+  --w_bits 2 \
+  --qat_baseline winq \
+  --winq_reinit_steps 1 \
+  --winq_reinit_alpha 0.2 \
+  --winq_noise_sigma 1e-3 \
+  --winq_clip_noise_sigma 1e-3 \
+  --winq_noise_location pre

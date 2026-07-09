@@ -6,7 +6,7 @@ from torch import nn
 from .utils_quant import QuantizeLinear
 
 
-LLAMA_QAT_LINEAR_NAMES = {
+LM_QAT_LINEAR_NAMES = {
     "q_proj",
     "k_proj",
     "v_proj",
@@ -16,18 +16,27 @@ LLAMA_QAT_LINEAR_NAMES = {
     "down_proj",
 }
 
+LLAMA_QAT_LINEAR_NAMES = LM_QAT_LINEAR_NAMES
+
 
 @torch.no_grad()
-def quantize_llama_linears(model: nn.Module, w_bits: int, quant_config) -> nn.Module:
-    """Replace Hugging Face LLaMA projection linears with WinQ QAT linears."""
+def quantize_lm_projection_linears(model: nn.Module, w_bits: int, quant_config) -> nn.Module:
+    """Replace HF decoder-LM projection linears with WinQ QAT linears."""
 
     _replace_linears(model, w_bits=w_bits, quant_config=quant_config)
     return model
 
 
+@torch.no_grad()
+def quantize_llama_linears(model: nn.Module, w_bits: int, quant_config) -> nn.Module:
+    """Backward-compatible alias for older large-model scripts."""
+
+    return quantize_lm_projection_linears(model, w_bits=w_bits, quant_config=quant_config)
+
+
 def _replace_linears(parent: nn.Module, w_bits: int, quant_config) -> None:
     for child_name, child in list(parent.named_children()):
-        if isinstance(child, nn.Linear) and child_name in LLAMA_QAT_LINEAR_NAMES:
+        if isinstance(child, nn.Linear) and child_name in LM_QAT_LINEAR_NAMES:
             parent._modules[child_name] = _clone_quantized_linear(
                 child,
                 w_bits=w_bits,

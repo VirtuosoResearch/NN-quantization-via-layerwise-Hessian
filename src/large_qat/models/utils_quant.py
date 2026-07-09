@@ -266,8 +266,6 @@ class QuantizeLinear(nn.Linear):
         self.noise_sigma_weights = 0.0
         self.noise_sigma_clipvals = 0.0
         self.trainable_noise_scale = False
-        self.weight_noise_scale = None
-        self.clip_noise_scale = None
         self._frozen_weight_noise = None
         self._frozen_clip_noise = None
         self._frozen_post_noise = None
@@ -277,6 +275,7 @@ class QuantizeLinear(nn.Linear):
             self._apply_noise_config(config)
 
     def _apply_noise_config(self, config):
+        self._clear_noise_scale_state()
         self.noise_injection = getattr(config, "noise_injection", False)
         self.pre_quantization_noise = getattr(config, "pre_quantization_noise", False)
         self.post_quantization_noise = getattr(config, "post_quantization_noise", False)
@@ -296,6 +295,15 @@ class QuantizeLinear(nn.Linear):
         else:
             self.register_buffer("weight_noise_scale", weight_sigma_init, persistent=False)
             self.register_buffer("clip_noise_scale", clip_sigma_init, persistent=False)
+
+    def _clear_noise_scale_state(self):
+        for name in ("weight_noise_scale", "clip_noise_scale"):
+            if name in self._parameters:
+                del self._parameters[name]
+            if name in self._buffers:
+                del self._buffers[name]
+            if name in self.__dict__:
+                delattr(self, name)
 
     def reset_noise_buffers(self):
         self._frozen_weight_noise = None
@@ -360,7 +368,7 @@ class QuantizeLinear(nn.Linear):
             device = weight.device
             dtype = weight.dtype
             weight_sigma = self._get_sigma_tensor(
-                self.weight_noise_scale,
+                getattr(self, "weight_noise_scale", None),
                 self.noise_sigma_weights,
                 device,
                 dtype,
@@ -368,7 +376,7 @@ class QuantizeLinear(nn.Linear):
             clip_sigma = None
             if clip_val is not None:
                 clip_sigma = self._get_sigma_tensor(
-                    self.clip_noise_scale,
+                    getattr(self, "clip_noise_scale", None),
                     self.noise_sigma_clipvals,
                     device,
                     clip_val.dtype,
