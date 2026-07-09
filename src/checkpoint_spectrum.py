@@ -17,6 +17,7 @@ from algorithms.adapters import configure_small_model_winq_noise
 from analysis.bit_config import apply_layerwise_bit_config
 from data.utils import DataReader, get_dataset
 from models.quantization import SLQ
+from config.model_sizes import MODEL_SIZE_PRESETS
 from models.utils import get_model
 from optim.utils import load_checkpoint
 
@@ -67,7 +68,10 @@ DATASET_NAMES = (
     "c4",
 )
 
-QAT_BASELINES = ("quest", "ste", "cage", "winq")
+QAT_BASELINES = ("quest", "ste", "cage", "winq", "lotion", "rat")
+MODEL_SIZE_TOKENS = tuple(
+    sorted(MODEL_SIZE_PRESETS.keys(), key=len, reverse=True)
+)
 MODEL_NAMES = ("llama", "base")
 
 
@@ -263,6 +267,18 @@ def make_model_config(
     return cfg
 
 
+def _apply_quantizer_overrides(cfg: argparse.Namespace, args: argparse.Namespace) -> None:
+    """Explicit --w-quant/--a-quant CLI values win over checkpoint config.
+
+    Needed to measure e.g. a LOTION checkpoint (identity forward in train
+    mode) in the same STE fake-quant loss landscape as the other baselines.
+    """
+    if getattr(args, "w_quant", None):
+        cfg.w_quant = args.w_quant
+    if getattr(args, "a_quant", None):
+        cfg.a_quant = args.a_quant
+
+
 def make_checkpoint_config(
     ckpt_path: Path,
     args: argparse.Namespace,
@@ -277,10 +293,12 @@ def make_checkpoint_config(
             "summary_path": str(summary_path),
             "inferred_from_path": infer_config_from_checkpoint_path(ckpt_path),
         }
+        _apply_quantizer_overrides(cfg, args)
         return cfg, metadata
 
     checkpoint_values, metadata = checkpoint_config_values(ckpt_path, args)
     cfg = make_model_config(args, checkpoint_values)
+    _apply_quantizer_overrides(cfg, args)
     return cfg, metadata
 
 
@@ -386,7 +404,10 @@ def infer_config_from_checkpoint_path(ckpt_path: Path) -> dict[str, Any]:
         inferred["w_bits"] = int(quant_match.group(1))
         inferred["a_bits"] = int(quant_match.group(2))
 
-    model_size_match = re.search(r"(?:^|[_-])(\d+[A-Za-z]+)(?:[_-]|$)", exp_name)
+    model_size_match = re.search(
+        rf"(?:^|[_-])({'|'.join(re.escape(t) for t in MODEL_SIZE_TOKENS)})(?:[_-]|$)",
+        exp_name,
+    )
     if model_size_match:
         inferred["model_size"] = model_size_match.group(1)
 

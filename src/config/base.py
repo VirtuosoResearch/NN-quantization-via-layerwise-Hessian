@@ -30,6 +30,16 @@ DEFAULT_BASELINE_QUANTIZERS = {
         "w_quant": "STEQuantizer",
         "a_quant": "STEQuantizer",
     },
+    # LOTION/RAT (arXiv:2510.08757): weight-side method; activations stay on
+    # the STE fake-quant path so W4A4 runs are comparable to the other baselines.
+    "lotion": {
+        "w_quant": "LOTIONQuantizer",
+        "a_quant": "STEQuantizer",
+    },
+    "rat": {
+        "w_quant": "StochasticRoundingQuantizer",
+        "a_quant": "STEQuantizer",
+    },
 }
 
 
@@ -85,6 +95,25 @@ def parse_args(base_parser, args, namespace):
     parser.add_argument("--results-base-folder", default="./exps", type=str)
     parser.add_argument("--permanent-ckpt-interval", default=2000, type=int)
     parser.add_argument("--latest-ckpt-interval", default=2000, type=int)
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        type=str,
+        help=(
+            "Where to write checkpoints. Defaults to results/ckpts/<exp_name>; "
+            "set explicitly when the same exp_name is reused across seeds."
+        ),
+    )
+    parser.add_argument(
+        "--time-budget-hours",
+        default=0.0,
+        type=float,
+        help=(
+            "Checkpoint and exit cleanly after this many hours of training "
+            "(0 = no limit). For cluster walltime limits; resume with "
+            "--auto-resume true."
+        ),
+    )
     parser.add_argument("--resume-from", default=None, type=str)
     parser.add_argument(
         "--resume-weights-only",
@@ -199,22 +228,33 @@ def parse_args(base_parser, args, namespace):
     # Dataset params
     parser.add_argument("--datasets-dir", type=str, default=str(DEFAULT_DATASETS_DIR))
     parser.add_argument("--hf-cache-dir", type=str, default=str(DEFAULT_HF_CACHE_DIR))
+    dataset_choices = [
+        "wikitext",
+        "shakespeare-char",
+        "arxiv",
+        "arxiv2000",
+        "arxiv+wiki",
+        "openwebtext2",
+        "redpajama",
+        "slimpajama",
+        "slimpajama_chunk1",
+        "redpajamav2",
+        "c4",
+    ]
     parser.add_argument(
         "--dataset",
         default="slimpajama",
-        choices=[
-            "wikitext",
-            "shakespeare-char",
-            "arxiv",
-            "arxiv2000",
-            "arxiv+wiki",
-            "openwebtext2",
-            "redpajama",
-            "slimpajama",
-            "slimpajama_chunk1",
-            "redpajamav2",
-            "c4",
-        ],
+        choices=dataset_choices,
+    )
+    parser.add_argument(
+        "--eval-dataset",
+        default=None,
+        choices=dataset_choices,
+        help=(
+            "Optional held-out eval dataset for val PPL (e.g. wikitext while "
+            "training on slimpajama). Defaults to the val split of --dataset. "
+            "Must use the same tokenizer as --dataset."
+        ),
     )
     parser.add_argument(
         "--tokenizer", default="gpt2", type=str, choices=["gpt2", "mistral"]
@@ -304,10 +344,22 @@ def parse_args(base_parser, args, namespace):
     )
 
     # STE and QuEST use the base QAT loop. CAGE and WinQ add training-time hooks.
+    # LOTION trains on FP weights + Gauss-Newton penalty; RAT uses stochastic
+    # rounding in the forward pass.
     parser.add_argument(
         "--qat-baseline",
         default="quest",
-        choices=["ste", "quest", "cage", "winq"],
+        choices=["ste", "quest", "cage", "winq", "lotion", "rat"],
+    )
+    parser.add_argument(
+        "--lotion-lambda",
+        default=1.0,
+        type=float,
+        help=(
+            "Multiplier on LOTION's 1/2 tr(G Sigma) Gauss-Newton penalty. "
+            "1.0 is the paper's Taylor coefficient; 0.0 turns lotion into an "
+            "FP-train/RTN-eval PTQ baseline."
+        ),
     )
     parser.add_argument(
         "--nso-lambda",
@@ -469,7 +521,10 @@ def get_exp_name(args) -> str:
 
 def configure_checkpointing(args, exp_name: str) -> None:
     default_ckpt_dir = REPO_ROOT / "results" / "ckpts" / exp_name
-    args.checkpoint_dir = str(Path(getattr(args, "checkpoint_dir", default_ckpt_dir)))
+    if getattr(args, "checkpoint_dir", None) is None:
+        args.checkpoint_dir = str(default_ckpt_dir)
+    else:
+        args.checkpoint_dir = str(Path(args.checkpoint_dir))
     if args.latest_ckpt_interval <= 0:
         args.latest_ckpt_interval = max(
             1, args.log_interval or args.eval_interval or 100

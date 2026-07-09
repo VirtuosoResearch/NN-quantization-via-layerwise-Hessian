@@ -18,6 +18,12 @@ class QuantizedWeightHandle:
 def _quantized_weight_for(module: torch.nn.Module) -> torch.Tensor:
     """Call quantized_weight without training-time noise across local module APIs."""
 
+    quantizer = getattr(module, "weight_quantizer", None)
+    quantize_hard = getattr(quantizer, "quantize_hard", None)
+    if callable(quantize_hard):
+        # LOTION-style quantizers are identity in train mode; NSO and the
+        # layerwise analyses need the actual RTN grid point regardless of mode.
+        return quantize_hard(module.weight)
     try:
         return module.quantized_weight(apply_winq_noise=False)
     except TypeError:

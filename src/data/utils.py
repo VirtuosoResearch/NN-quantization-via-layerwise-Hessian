@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import numpy as np
 from typing import Dict, Optional, Union
 import torch
@@ -44,6 +45,23 @@ def configure_hf_cache(
     os.environ["HF_DATASETS_CACHE"] = str(datasets_cache)
     if verbose:
         print(f"Hugging Face cache: {cache_dir}")
+
+
+# Tokenizer used by each dataset's .bin files. Train and eval datasets must
+# match, otherwise the token id spaces differ and PPL is meaningless.
+DATASET_TOKENIZER = {
+    "wikitext": "gpt2",
+    "shakespeare-char": "char",
+    "arxiv": "gpt2",
+    "arxiv2000": "gpt2",
+    "arxiv+wiki": "gpt2",
+    "openwebtext2": "gpt2",
+    "redpajama": "gpt2",
+    "redpajamav2": "gpt2",
+    "slimpajama": "gpt2",
+    "slimpajama_chunk1": "gpt2",
+    "c4": "llama2",
+}
 
 
 def get_dataset(args) -> Dict[str, np.ndarray]:
@@ -105,7 +123,28 @@ def get_dataset(args) -> Dict[str, np.ndarray]:
 
 
 def get_data_readers(args, verbose=True):
+    eval_dataset = getattr(args, "eval_dataset", None)
+    if eval_dataset == args.dataset:
+        eval_dataset = None
+    if eval_dataset is not None:
+        # Fail fast, before any (potentially hours-long) dataset tokenization.
+        assert DATASET_TOKENIZER[args.dataset] == DATASET_TOKENIZER[eval_dataset], (
+            f"Tokenizer mismatch: --dataset {args.dataset} uses "
+            f"'{DATASET_TOKENIZER[args.dataset]}' but --eval-dataset "
+            f"{eval_dataset} uses '{DATASET_TOKENIZER[eval_dataset]}'. "
+            "Val PPL would be computed over a different token id space."
+        )
+
     data_srcs = get_dataset(args)
+    val_src = data_srcs["val"]
+    if eval_dataset is not None:
+        eval_args = SimpleNamespace(
+            dataset=eval_dataset, datasets_dir=args.datasets_dir
+        )
+        val_src = get_dataset(eval_args)["val"]
+        if verbose:
+            print(f"Eval dataset: '{eval_dataset}' (val split)")
+
     train_reader = DataReader(
         data_src=data_srcs["train"],
         batch_size=args.batch_size,
@@ -115,14 +154,17 @@ def get_data_readers(args, verbose=True):
         auto_shard=True,
         keep_in_ram=args.data_in_ram,
     )
+    # Sequential val reader: eval always covers the same fixed, non-overlapping
+    # windows (stride = sequence_length from token 0), independent of data_seed.
     val_reader = DataReader(
-        data_src=data_srcs["val"],
+        data_src=val_src,
         batch_size=args.batch_size,
         sequence_length=args.sequence_length,
         seed=args.data_seed,
         with_replacement=False,
         auto_shard=False,
         keep_in_ram=args.data_in_ram,
+        sequential=True,
     )
     if verbose:
         print(f"Num training tokens: {train_reader.num_tokens}")
@@ -140,7 +182,9 @@ class DataReader:
         with_replacement=False,
         auto_shard=True,
         keep_in_ram=False,
+        sequential=False,
     ):
+        self.sequential = sequential
         if isinstance(data_src, (str, Path)):
             self.data_path = Path(data_src)
             self.keep_in_ram = keep_in_ram
@@ -231,6 +275,14 @@ class DataReader:
         return rng.integers(len(self), self.batch_size)
 
     def _shuffle_epoch(self, epoch):
+        if self.sequential:
+            # Fixed non-overlapping windows from token 0, identical every epoch
+            # and independent of the seed. Used for deterministic evaluation.
+            self.order = np.arange((len(self)) // self.sequence_length - 1)
+            self.epoch_offset = 0
+            self.last_epoch = epoch
+            self.num_batches_of_seqlen = len(self.order) // self.batch_size
+            return
         seed = self.seed + epoch
         rng = np.random.default_rng(seed)
         # Drop one sequence to allow different offsets per epoch:

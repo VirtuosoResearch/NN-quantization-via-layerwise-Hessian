@@ -112,6 +112,60 @@ class STEQuantizer(BaseQuantizer):
         return x + (xq - x).detach()
 
 
+class LOTIONQuantizer(STEQuantizer):
+    """LOTION (Kwun et al. 2025, arXiv:2510.08757) weight quantizer.
+
+    Training forward is identity: LOTION optimizes the smoothed surrogate
+    L(w) + 1/2 tr(G Sigma_eps), imposed by the Gauss-Newton penalty in
+    optim/lotion.py, not by fake-quant. Eval forward rounds to nearest on
+    the same centered grid as STEQuantizer so val PPL is comparable to STE
+    runs. quantize_hard() exposes RTN regardless of mode (used by NSO and
+    analysis code, where train-mode identity would be wrong).
+    """
+
+    def scale_and_step(self, x):
+        assert self.centered, "LOTION penalty assumes the centered STE grid"
+        scale = (
+            OPTIMAL_GAUSSIAN_SCALES[self.bits]
+            * torch.sqrt(torch.mean(x**2, dim=-1, keepdim=True))
+            + 1e-8
+        )
+        step = 2 * scale / (self.n_levels - 1)
+        return scale, step
+
+    def quantize_hard(self, x):
+        return STEQuantizer.forward(self, x)
+
+    def forward(self, x):
+        if self.training:
+            return x
+        return self.quantize_hard(x)
+
+
+class StochasticRoundingQuantizer(STEQuantizer):
+    """RAT baseline (as in the LOTION paper): training forward simulates
+    unbiased stochastic rounding, backward is STE. Eval forward is
+    deterministic round-to-nearest."""
+
+    def forward(self, x):
+        if not self.training:
+            return STEQuantizer.forward(self, x)
+        assert self.centered, "StochasticRoundingQuantizer assumes centered grid"
+        scale = (
+            OPTIMAL_GAUSSIAN_SCALES[self.bits]
+            * torch.sqrt(torch.mean(x**2, dim=-1, keepdim=True))
+            + 1e-8
+        )
+        step = 2 * scale / (self.n_levels - 1)
+        x_clip = torch.clamp(x, -scale, scale)
+        with torch.no_grad():
+            u = x_clip / step + 1 / 2
+            lower = torch.floor(u)
+            delta = u - lower
+            xq = (lower + torch.bernoulli(delta) - 1 / 2) * step
+        return x + (xq - x).detach()
+
+
 class ClipQuantizer(STEQuantizer):
     def __init__(self, bits=4, centered=True, clip_scale: float = 1.0):
         super().__init__(bits, centered)
@@ -1142,6 +1196,8 @@ QUANTIZER_CLASSES = {
     "NoQuantizer": NoQuantizer,
     "UniformQuantizer": UniformQuantizer,
     "STEQuantizer": STEQuantizer,
+    "LOTIONQuantizer": LOTIONQuantizer,
+    "StochasticRoundingQuantizer": StochasticRoundingQuantizer,
     "ClipQuantizer": ClipQuantizer,
     "HalfHadamardClipQuantizer": HalfHadamardClipQuantizer,
     "HadamardClipQuantizer": HadamardClipQuantizer,

@@ -51,8 +51,10 @@ def build_optimizer(args, group_specs):
 def build_scheduler(args, opt, group_specs):
     if args.scheduler == "none":
         return None
+    # Eval-only runs (--iterations 0) and other no-train configs skip scheduling.
+    if args.iterations <= 0 or args.warmup_steps >= args.iterations:
+        return None
 
-    assert args.warmup_steps < args.iterations, "Warmup steps must be < iterations."
     if args.scheduler in ["cos", "linear"]:
         return torch.optim.lr_scheduler.OneCycleLR(
             optimizer=opt,

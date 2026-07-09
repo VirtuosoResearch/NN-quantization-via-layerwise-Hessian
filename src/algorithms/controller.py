@@ -78,6 +78,8 @@ def make_qat_algorithm_controller(
             )
         )
 
-    if baseline not in {"ste", "quest"}:
+    # lotion/rat need no post-step hooks: LOTION's penalty is added to the
+    # loss in the training loop, RAT lives entirely in its quantizer.
+    if baseline not in {"ste", "quest", "lotion", "rat"}:
         raise ValueError(f"Unknown QAT baseline: {baseline}")
     return QATAlgorithmController()
