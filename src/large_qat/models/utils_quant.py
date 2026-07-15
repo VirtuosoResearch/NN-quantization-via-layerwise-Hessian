@@ -9,6 +9,52 @@ import math
 import torch
 import torch.nn as nn
 
+
+_OPTIMAL_GAUSSIAN_SCALES = {
+    1: 0.7978845587140913,
+    2: 1.4935346200015913,
+    3: 2.051068354131873,
+    4: 2.513930578568423,
+    5: 2.9160938834961225,
+    6: 3.276597282593217,
+    7: 3.6010497188221655,
+    8: 3.884938678807525,
+}
+
+
+class ActivationSTEQuantizer(nn.Module):
+    """Per-token symmetric activation fake quantization with identity STE."""
+
+    def __init__(self, bits=16):
+        super().__init__()
+        self.bits = int(bits)
+        if self.bits < 16 and self.bits not in _OPTIMAL_GAUSSIAN_SCALES:
+            raise ValueError(
+                f"Activation STE supports integer bit widths 1 through 8 or 16, got {bits}"
+            )
+
+    def forward(self, activation):
+        if self.bits >= 16:
+            return activation
+
+        with torch.no_grad():
+            rms = torch.sqrt(
+                torch.mean(activation.float().square(), dim=-1, keepdim=True)
+            )
+            scale = (_OPTIMAL_GAUSSIAN_SCALES[self.bits] * rms).to(
+                dtype=activation.dtype
+            ) + 1e-8
+            num_levels = 2**self.bits
+            step = 2 * scale / (num_levels - 1)
+            quantized = (
+                torch.round(torch.clamp(activation, -scale, scale) / step + 0.5)
+                * step
+                - step / 2
+            )
+
+        return activation + (quantized - activation).detach()
+
+
 class LsqBinaryTernaryExtension(torch.autograd.Function):
     """
     Modified from Learned Step-size Quantization.
@@ -241,7 +287,6 @@ class StretchedElasticQuant(torch.autograd.Function):
         return grad_input, grad_alpha, None, None
 
 
-
 class QuantizeLinear(nn.Linear):
     def __init__(
         self,
@@ -255,6 +300,12 @@ class QuantizeLinear(nn.Linear):
         super(QuantizeLinear, self).__init__(*kargs, bias=bias)
         self.w_bits = w_bits
         self.weight_layerwise = weight_layerwise
+        self.a_bits = int(getattr(config, "a_bits", 16))
+        self.activation_quantizer = (
+            ActivationSTEQuantizer(self.a_bits)
+            if getattr(config, "qat_baseline", None) == "ste" and self.a_bits < 16
+            else None
+        )
         # params for weight quant
         if self.w_bits < 16:
             self.weight_clip_val = nn.Parameter(torch.Tensor(self.weight.shape[0], 1))
@@ -415,6 +466,8 @@ class QuantizeLinear(nn.Linear):
         return q_weight
 
     def forward(self, input_):
+        if self.activation_quantizer is not None:
+            input_ = self.activation_quantizer(input_)
         # quantize weight
         assert len(self.weight.size()) == 2
         weight = self.quantized_weight(dtype=input_.dtype, apply_noise=True)

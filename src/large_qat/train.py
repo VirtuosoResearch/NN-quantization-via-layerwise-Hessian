@@ -9,16 +9,199 @@ from pathlib import Path
 import torch
 import transformers
 from transformers import Trainer, default_data_collator
-from transformers.trainer_utils import get_last_checkpoint
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, get_last_checkpoint
 
 from .args import parse_large_args
-from .callbacks import SharedQATAlgorithmCallback
-from .data import load_lm_datasets
+from .callbacks import (
+    CPJS_STATE_NAME,
+    QWeightJumpCallback,
+    SharedQATAlgorithmCallback,
+)
+from .data import close_lm_dataset, load_lm_datasets
 from .models import quantize_lm_projection_linears
+
+
+STREAMING_STATE_NAME = "streaming_state_rank{rank}.pt"
+STREAMING_STATE_COMPLETE = "streaming_state_complete.json"
+
+
+class StreamingCheckpointTrainer(Trainer):
+    """Trainer that stores each DDP rank's exact streaming-data position."""
+
+    def __init__(self, *args, qat_algorithm_callback=None, **kwargs):
+        self.qat_algorithm_callback = qat_algorithm_callback
+        super().__init__(*args, **kwargs)
+
+    def _clip_grad_norm(self, model):
+        # Accelerate normally unscales FP16 gradients inside clip_grad_norm_.
+        # CPJS must observe those unscaled gradients, so perform the unscale
+        # explicitly and avoid asking GradScaler to do it a second time.
+        fp16_amp = (
+            self.accelerator.native_amp
+            and self.accelerator.mixed_precision == "fp16"
+        )
+        if fp16_amp:
+            self.accelerator.unscale_gradients(optimizer=self.optimizer)
+        if self.qat_algorithm_callback is not None:
+            self.qat_algorithm_callback.before_gradient_clipping()
+        if fp16_amp:
+            return torch.nn.utils.clip_grad_norm_(
+                model.parameters(), self.args.max_grad_norm
+            )
+        return super()._clip_grad_norm(model)
+
+    def _run_epoch(self, *args, **kwargs):
+        resume_from_checkpoint = kwargs.get("resume_from_checkpoint")
+        if (
+            resume_from_checkpoint is not None
+            and self.args.ignore_data_skip
+            and not getattr(self, "_resume_rng_loaded_without_replay", False)
+        ):
+            # Upstream Trainer only restores RNG while replaying skipped data, or
+            # when the resumed step is zero. Stateful streaming resume deliberately
+            # disables replay, so restore it explicitly immediately before iteration.
+            self._load_rng_state(resume_from_checkpoint)
+            self._resume_rng_loaded_without_replay = True
+        return super()._run_epoch(*args, **kwargs)
+
+    def _save_checkpoint(self, model, trial):
+        # TrainerState loaded from an older run can retain a stale batch-size
+        # value indefinitely. Refresh it before writing the next checkpoint.
+        self.state.train_batch_size = self._train_batch_size
+        super()._save_checkpoint(model, trial)
+        run_dir = Path(self._get_output_dir(trial=trial))
+        output_dir = run_dir / f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if self.args.should_save and self.qat_algorithm_callback is not None:
+            controller = self.qat_algorithm_callback.controller
+            if controller is not None and controller.cpjs is not None:
+                destination = output_dir / CPJS_STATE_NAME
+                temporary = destination.with_name(
+                    f".{destination.name}.tmp-{os.getpid()}"
+                )
+                torch.save(controller.cpjs.state_dict(), temporary)
+                os.replace(temporary, destination)
+
+        state_dict = getattr(self.train_dataset, "streaming_state_dict", None)
+        if not callable(state_dict):
+            return
+        rank = self.args.process_index
+        state = state_dict()
+        if state is None:
+            state = {
+                "version": 1,
+                "rank": rank,
+                "world_size": self.args.world_size,
+                "inactive": True,
+            }
+        state["global_step"] = self.state.global_step
+        state["per_device_train_batch_size"] = self.args.per_device_train_batch_size
+        state["gradient_accumulation_steps"] = self.args.gradient_accumulation_steps
+
+        destination = output_dir / STREAMING_STATE_NAME.format(rank=rank)
+        temporary = destination.with_name(f".{destination.name}.tmp-{os.getpid()}")
+        torch.save(state, temporary)
+        os.replace(temporary, destination)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.barrier()
+        if rank == 0:
+            marker = output_dir / STREAMING_STATE_COMPLETE
+            marker_temporary = marker.with_name(f".{marker.name}.tmp-{os.getpid()}")
+            with marker_temporary.open("w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "version": 1,
+                        "global_step": self.state.global_step,
+                        "world_size": self.args.world_size,
+                    },
+                    handle,
+                )
+            os.replace(marker_temporary, marker)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.barrier()
+
+
+def _load_streaming_checkpoint_state(dataset, checkpoint, training_args) -> bool:
+    """Load this rank's data cursor, returning whether replay must be disabled."""
+    load_state_dict = getattr(dataset, "load_streaming_state_dict", None)
+    if checkpoint is None or not callable(load_state_dict):
+        return False
+
+    marker_path = Path(checkpoint) / STREAMING_STATE_COMPLETE
+    if not marker_path.is_file():
+        return False
+    with marker_path.open(encoding="utf-8") as handle:
+        marker = json.load(handle)
+    expected_step = int(Path(checkpoint).name.rsplit("-", 1)[-1])
+    if marker.get("version") != 1:
+        raise ValueError(
+            f"Unsupported streaming completion marker version: {marker.get('version')}"
+        )
+    if marker.get("global_step") != expected_step:
+        raise ValueError(
+            f"Streaming completion marker {marker_path} belongs to global step "
+            f"{marker.get('global_step')}, expected {expected_step}."
+        )
+    if marker.get("world_size") != training_args.world_size:
+        raise ValueError(
+            "Streaming checkpoint world-size mismatch: "
+            f"saved={marker.get('world_size')}, current={training_args.world_size}."
+        )
+
+    rank = training_args.process_index
+    state_path = Path(checkpoint) / STREAMING_STATE_NAME.format(rank=rank)
+    if not state_path.is_file():
+        raise FileNotFoundError(
+            f"Completed streaming checkpoint is missing rank {rank} state: {state_path}"
+        )
+
+    state = torch.load(state_path, map_location="cpu", weights_only=False)
+    if state.get("version") != 1 or state.get("rank") != rank:
+        raise ValueError(
+            f"Invalid streaming state metadata in {state_path}: "
+            f"version/rank={state.get('version')}/{state.get('rank')}, "
+            f"expected=1/{rank}."
+        )
+    if state.get("global_step") != expected_step:
+        raise ValueError(
+            f"Streaming state {state_path} belongs to global step "
+            f"{state.get('global_step')}, expected {expected_step}."
+        )
+    if state.get("world_size") != training_args.world_size:
+        raise ValueError(
+            "Streaming checkpoint world-size mismatch: "
+            f"saved={state.get('world_size')}, current={training_args.world_size}."
+        )
+    saved_batch_size = state.get("per_device_train_batch_size")
+    if saved_batch_size != training_args.per_device_train_batch_size:
+        raise ValueError(
+            "Streaming checkpoint per-device batch-size mismatch: "
+            f"saved={saved_batch_size}, "
+            f"current={training_args.per_device_train_batch_size}."
+        )
+    saved_accumulation = state.get("gradient_accumulation_steps")
+    if saved_accumulation != training_args.gradient_accumulation_steps:
+        raise ValueError(
+            "Streaming checkpoint gradient-accumulation mismatch: "
+            f"saved={saved_accumulation}, "
+            f"current={training_args.gradient_accumulation_steps}."
+        )
+    if not state.get("inactive", False):
+        load_state_dict(state)
+    return True
 
 
 def _configure_winq_config(config, model_args, training_args) -> None:
     config.w_bits = model_args.w_bits
+    config.a_bits = getattr(model_args, "a_bits", 4)
+    config.qat_baseline = training_args.qat_baseline
+    config.quest_hadamard_block_size = getattr(
+        model_args, "quest_hadamard_block_size", 128
+    )
+    config.quest_weight_trust = getattr(model_args, "quest_weight_trust", None)
+    config.quest_activation_trust = getattr(
+        model_args, "quest_activation_trust", None
+    )
     config.share_embedding = model_args.share_embedding
     if model_args.share_embedding:
         config.tie_word_embeddings = True
@@ -58,12 +241,21 @@ def _initialize_weight_clip_values(model, w_bits: int) -> None:
 
 def _resolve_resume_checkpoint(training_args):
     if training_args.resume_from_checkpoint_path:
-        return training_args.resume_from_checkpoint_path
-    if not training_args.auto_resume:
-        return None
-    if not Path(training_args.output_dir).exists():
-        return None
-    return get_last_checkpoint(training_args.output_dir)
+        return training_args.resume_from_checkpoint_path, False
+
+    # Once the WinQ run has written a checkpoint, resume it without applying
+    # the one-time STE -> WinQ interpolation again.
+    if training_args.auto_resume and Path(training_args.output_dir).exists():
+        checkpoint = get_last_checkpoint(training_args.output_dir)
+        if checkpoint is not None:
+            return checkpoint, False
+
+    if (
+        training_args.qat_baseline == "winq"
+        and training_args.winq_ste_checkpoint_path
+    ):
+        return training_args.winq_ste_checkpoint_path, True
+    return None, False
 
 
 def _save_run_config(model_args, data_args, training_args) -> None:
@@ -93,6 +285,9 @@ def _configure_wandb(training_args) -> None:
 def main():
     model_args, data_args, training_args = parse_large_args()
     _configure_wandb(training_args)
+    resume_from_checkpoint, interpolate_on_train_begin = _resolve_resume_checkpoint(
+        training_args
+    )
     dtype = torch.bfloat16 if training_args.bf16 else torch.float32
 
     config = transformers.AutoConfig.from_pretrained(model_args.input_model_name_or_path)
@@ -120,10 +315,44 @@ def main():
         add_eos_token=model_args.add_eos_token,
     )
     train_dataset, eval_dataset = load_lm_datasets(data_args, training_args, tokenizer)
+    if training_args.dataloader_num_workers != 0 and callable(
+        getattr(train_dataset, "streaming_state_dict", None)
+    ):
+        raise ValueError(
+            "Exact streaming checkpoint resume currently requires "
+            "--dataloader_num_workers 0."
+        )
+    if training_args.resume_streaming_state and _load_streaming_checkpoint_state(
+        train_dataset, resume_from_checkpoint, training_args
+    ):
+        # The dataset is already positioned at the exact next block. Letting Trainer
+        # also skip global_step batches would advance it a second time.
+        training_args.ignore_data_skip = True
+        if training_args.process_index == 0:
+            print(
+                f"Loaded streaming data position from {resume_from_checkpoint}; "
+                "disabling Trainer data replay."
+            )
+    elif resume_from_checkpoint is not None and not training_args.resume_streaming_state:
+        training_args.ignore_data_skip = True
+        if training_args.process_index == 0:
+            print(
+                "Streaming cursor restoration explicitly disabled; using newly "
+                "read streaming batches without Trainer replay."
+            )
 
     callbacks = []
-    if training_args.qat_baseline in {"winq", "cage"}:
-        callbacks.append(SharedQATAlgorithmCallback(training_args))
+    qat_algorithm_callback = None
+    if training_args.qat_baseline in {"winq", "cage", "cpjs"}:
+        qat_algorithm_callback = SharedQATAlgorithmCallback(
+            training_args,
+            interpolate_on_train_begin=interpolate_on_train_begin,
+            resume_from_checkpoint=resume_from_checkpoint,
+        )
+        callbacks.append(qat_algorithm_callback)
+    if training_args.track_qweight_jumps:
+        # Placing this after algorithm callbacks observes the final post-step state.
+        callbacks.append(QWeightJumpCallback(training_args))
 
     trainer_kwargs = {
         "model": model,
@@ -132,30 +361,39 @@ def main():
         "eval_dataset": eval_dataset if training_args.do_eval else None,
         "data_collator": default_data_collator,
         "callbacks": callbacks,
+        "qat_algorithm_callback": qat_algorithm_callback,
     }
     try:
-        trainer = Trainer(**trainer_kwargs, processing_class=tokenizer)
+        trainer = StreamingCheckpointTrainer(
+            **trainer_kwargs, processing_class=tokenizer
+        )
     except TypeError as exc:
         if "processing_class" not in str(exc):
             raise
-        trainer = Trainer(**trainer_kwargs, tokenizer=tokenizer)
+        trainer = StreamingCheckpointTrainer(**trainer_kwargs, tokenizer=tokenizer)
     if trainer.is_world_process_zero():
         _save_run_config(model_args, data_args, training_args)
 
     if training_args.do_train:
-        resume_from_checkpoint = _resolve_resume_checkpoint(training_args)
-        trainer.train(resume_from_checkpoint=resume_from_checkpoint)
-        trainer.save_state()
-        trainer.save_model(model_args.output_model_dir or training_args.output_dir)
+        try:
+            trainer.train(resume_from_checkpoint=resume_from_checkpoint)
+            trainer.save_state()
+            if training_args.save_final_model:
+                trainer.save_model(model_args.output_model_dir or training_args.output_dir)
+        finally:
+            close_lm_dataset(train_dataset)
 
     if training_args.do_eval:
-        metrics = trainer.evaluate()
         try:
-            metrics["perplexity"] = math.exp(metrics["eval_loss"])
-        except OverflowError:
-            metrics["perplexity"] = float("inf")
-        trainer.log_metrics("eval", metrics)
-        trainer.save_metrics("eval", metrics)
+            metrics = trainer.evaluate()
+            try:
+                metrics["perplexity"] = math.exp(metrics["eval_loss"])
+            except OverflowError:
+                metrics["perplexity"] = float("inf")
+            trainer.log_metrics("eval", metrics)
+            trainer.save_metrics("eval", metrics)
+        finally:
+            close_lm_dataset(eval_dataset)
 
 
 if __name__ == "__main__":

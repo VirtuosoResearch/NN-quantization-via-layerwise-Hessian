@@ -8,6 +8,7 @@ from torch.optim import Optimizer
 
 from .adapters import configure_small_model_winq_noise
 from .cage import CAGECorrection
+from .cpjs import CPJSGradientScaler
 from .winq import WinQReinitializer
 
 
@@ -15,11 +16,13 @@ from .winq import WinQReinitializer
 class QATAlgorithmController:
     cage: Optional[CAGECorrection] = None
     winq: Optional[WinQReinitializer] = None
+    cpjs: Optional[CPJSGradientScaler] = None
 
     def state_dict(self) -> Dict[str, Any]:
         return {
             "cage": None if self.cage is None else self.cage.state_dict(),
             "winq": None if self.winq is None else self.winq.state_dict(),
+            "cpjs": None if self.cpjs is None else self.cpjs.state_dict(),
         }
 
     def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
@@ -29,6 +32,12 @@ class QATAlgorithmController:
             self.cage.load_state_dict(state["cage"])
         if self.winq is not None and state.get("winq") is not None:
             self.winq.load_state_dict(state["winq"])
+        if self.cpjs is not None and state.get("cpjs") is not None:
+            self.cpjs.load_state_dict(state["cpjs"])
+
+    def before_gradient_clipping(self) -> None:
+        if self.cpjs is not None:
+            self.cpjs.scale_before_clipping()
 
     def step(self) -> Dict[str, float]:
         stats: Dict[str, float] = {}
@@ -36,6 +45,10 @@ class QATAlgorithmController:
             stats.update(self.cage.step())
         if self.winq is not None:
             stats.update(self.winq.step())
+        if self.cpjs is not None:
+            # CPJS already scaled this step's gradients before global clipping,
+            # or through its optimizer pre-hook fallback when clipping is off.
+            stats.update(self.cpjs.stats)
         return stats
 
 
@@ -77,6 +90,24 @@ def make_qat_algorithm_controller(
                 module_order=getattr(cfg, "layerwise_qat_order_modules", None),
             )
         )
+
+    if baseline == "cpjs":
+        cpjs = CPJSGradientScaler(
+            model=model,
+            gamma=cfg.cpjs_gamma,
+            eps=cfg.cpjs_eps,
+            granularity=cfg.cpjs_granularity,
+            group_size=cfg.cpjs_group_size,
+            beta=cfg.cpjs_beta,
+            module_order=getattr(cfg, "layerwise_qat_order_modules", None),
+        )
+        # accelerate.AcceleratedOptimizer wraps the real torch optimizer and
+        # calls `self.optimizer.step(...)` directly, bypassing its own (never
+        # initialized) pre-hook machinery; register on the wrapped optimizer
+        # instead so the hook actually fires.
+        inner_optimizer = getattr(optimizer, "optimizer", optimizer)
+        inner_optimizer.register_step_pre_hook(cpjs.optimizer_step_pre_hook)
+        return QATAlgorithmController(cpjs=cpjs)
 
     if baseline not in {"ste", "quest"}:
         raise ValueError(f"Unknown QAT baseline: {baseline}")

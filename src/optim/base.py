@@ -230,6 +230,8 @@ def train(
             substep += 1
 
         measurement_stats = measurements.step(curr_iter + 1)
+        if baseline_controller is not None:
+            baseline_controller.before_gradient_clipping()
         if cfg.grad_clip != 0.0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         if cfg.opt == "SFAdamW":

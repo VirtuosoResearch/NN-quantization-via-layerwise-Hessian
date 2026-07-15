@@ -1,4 +1,12 @@
 from .quantize_hf import quantize_llama_linears, quantize_lm_projection_linears
-from .utils_quant import QuantizeLinear
+from .quest import QuestHadamardTrustQuantizer, QuestLinear
+from .utils_quant import ActivationSTEQuantizer, QuantizeLinear
 
-__all__ = ["QuantizeLinear", "quantize_llama_linears", "quantize_lm_projection_linears"]
+__all__ = [
+    "ActivationSTEQuantizer",
+    "QuantizeLinear",
+    "QuestHadamardTrustQuantizer",
+    "QuestLinear",
+    "quantize_llama_linears",
+    "quantize_lm_projection_linears",
+]

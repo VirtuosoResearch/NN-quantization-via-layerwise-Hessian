@@ -12,7 +12,7 @@ References:
 from __future__ import annotations
 
 import gc
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 import torch
 import torch.nn as nn
@@ -247,6 +247,7 @@ def nn_hessian_matvec(
     device: torch.device,
     loss_reduction: str = "mean",
     loss_uses_model: bool = False,
+    parameters: Optional[Iterable[nn.Parameter]] = None,
 ) -> tuple[Callable[[torch.Tensor], torch.Tensor], int]:
     """Build a true Hessian-vector product operator for a neural network.
 
@@ -261,6 +262,9 @@ def nn_hessian_matvec(
         device: torch device.
         loss_reduction: reduction used by loss_fn across the batch. Must be
             "mean" or "sum" so the dataset-average Hessian is scaled correctly.
+        parameters: optional parameter subset defining the Hessian subspace.
+            Other model parameters remain fixed. Defaults to every trainable
+            model parameter.
 
     Returns:
         (matvec_fn, num_params)
@@ -268,7 +272,17 @@ def nn_hessian_matvec(
     if loss_reduction not in {"mean", "sum"}:
         raise ValueError("loss_reduction must be 'mean' or 'sum'.")
 
-    params = [p for p in model.parameters() if p.requires_grad]
+    params = (
+        [p for p in model.parameters() if p.requires_grad]
+        if parameters is None
+        else list(parameters)
+    )
+    if not params:
+        raise ValueError("Hessian parameter subset must not be empty.")
+    if any(not p.requires_grad for p in params):
+        raise ValueError("Every Hessian parameter must have requires_grad=True.")
+    if len({id(p) for p in params}) != len(params):
+        raise ValueError("Hessian parameter subset contains duplicate parameters.")
     num_params = sum(p.numel() for p in params)
 
     batches = [(x.to(device), y.to(device)) for x, y in data_loader]
@@ -351,6 +365,7 @@ class SLQ:
         mode: str = "fisher",
         loss_reduction: str = "mean",
         loss_uses_model: bool = False,
+        parameters: Optional[Iterable[nn.Parameter]] = None,
     ):
         """
         Args:
@@ -365,6 +380,10 @@ class SLQ:
                   may have negative eigenvalues). Only used with model.
             loss_reduction: reduction used by loss_fn across the batch. Must
                   be "mean" or "sum". Only used with model.
+            parameters: optional parameter subset for Hessian mode. This
+                  defines the coordinates of the Hessian while all other model
+                  parameters are held fixed. Fisher mode currently requires
+                  the default full trainable-parameter set.
         """
         if matrix is not None:
             self.dim = matrix.shape[0]
@@ -380,8 +399,13 @@ class SLQ:
                 self.matvec, self.dim = nn_hessian_matvec(
                     model, data_loader, loss_fn, dev,
                     loss_reduction=loss_reduction,
-                    loss_uses_model=loss_uses_model)
+                    loss_uses_model=loss_uses_model,
+                    parameters=parameters)
             else:
+                if parameters is not None:
+                    raise ValueError(
+                        "parameters is currently supported only in Hessian mode."
+                    )
                 self.matvec, self.dim = nn_fisher_matvec(
                     model, data_loader, loss_fn, dev,
                     loss_reduction=loss_reduction)

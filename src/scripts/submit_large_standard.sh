@@ -1,20 +1,25 @@
 #!/bin/bash
-#SBATCH --job-name=qat-ste-llama3-1b
-#SBATCH --partition=b200-batch
+#SBATCH --job-name=ste-llama3-1b
+#SBATCH --partition=rtx-batch
+#SBATCH --nodes=1
 #SBATCH --cpus-per-task=16
-#SBATCH --gpus=4
+#SBATCH --gpus-per-node=4
 #SBATCH --mem=128G
-#SBATCH --time=4:00:00
-#SBATCH --output=%x-%j.out
+#SBATCH --time=24:00:00
+#SBATCH --output=%j-%x.out
 
 set -euo pipefail
 
 module load miniforge3
 module load cuda
 
+source /home/zhang_zhens_neu/miniforge3/etc/profile.d/conda.sh
 conda activate qat
 
 cd /work/neu/p2026_0084_neu/NN-quantization-via-layerwise-Hessian
+
+CHECKPOINT_ROOT=${1:-${CHECKPOINT_ROOT:-/scratch/zhang_zhens_neu/QAT/checkpoint}}
+mkdir -p "${CHECKPOINT_ROOT}"
 
 export HF_HOME=/work/neu/p2026_0084_neu/dataset/.hf_cache
 export HF_HUB_CACHE="${HF_HOME}/hub"
@@ -25,14 +30,16 @@ mkdir -p "${HF_HUB_CACHE}" "${HF_DATASETS_CACHE}" "${TRANSFORMERS_CACHE}"
 
 MODEL_PRESET=llama-3-1b \
 NUM_GPUS=4 \
-GLOBAL_BATCH_SIZE=64 \
-GRADIENT_ACCUMULATION_STEPS=16 \
+PER_DEVICE_BATCH_SIZE=8 \
+GRADIENT_ACCUMULATION_STEPS=2 \
 MODEL_MAX_LENGTH=2048 \
 MAX_STEPS=240000 \
 TRAIN_TOKENS=20000000000 \
 SAVE_STEPS=2000 \
-SAVE_TOTAL_LIMIT=3 \
-OUTPUT_ROOT=./exps \
+SAVE_TOTAL_LIMIT=1000 \
+CHECKPOINT_ROOT="${CHECKPOINT_ROOT}" \
+OUTPUT_ROOT="${CHECKPOINT_ROOT}" \
 CACHE_DIR="${HF_HOME}" \
-W_BITS=2 \
+W_BITS=1 \
+A_BITS=16 \
 bash src/scripts/large_standard_finewebedu_train.sh

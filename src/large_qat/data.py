@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import weakref
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -79,21 +81,104 @@ class TextBlockIterableDataset(torch.utils.data.IterableDataset):
         self.tokenizer = tokenizer
         self.block_size = block_size
         self.text_field = text_field
+        self._active_iterators = weakref.WeakSet()
+        self._current_records = None
+        self._current_buffer: List[int] = []
+        self._pending_streaming_state = None
 
     def __iter__(self):
-        buffer: List[int] = []
-        for record in _iter_sharded_records(self.records):
-            text = record.get(self.text_field)
-            if text is None:
-                raise ValueError(f"Missing '{self.text_field}' in dataset record")
-            buffer.extend(self.tokenizer(text)["input_ids"])
-            while len(buffer) >= self.block_size:
-                block = buffer[: self.block_size]
-                buffer = buffer[self.block_size :]
-                yield {
-                    "input_ids": torch.tensor(block, dtype=torch.long),
-                    "labels": torch.tensor(block, dtype=torch.long),
-                }
+        iterator = self._iter_blocks()
+        self._active_iterators.add(iterator)
+        return iterator
+
+    def _iter_blocks(self):
+        sharded_records = _shard_records(self.records)
+        pending_state = self._pending_streaming_state
+        self._pending_streaming_state = None
+        if pending_state is not None:
+            records_state = pending_state.get("records_state")
+            load_state_dict = getattr(sharded_records, "load_state_dict", None)
+            if records_state is not None and not callable(load_state_dict):
+                raise RuntimeError(
+                    "The streaming dataset does not support load_state_dict(); "
+                    "it cannot resume from its saved data position."
+                )
+            if records_state is not None:
+                load_state_dict(records_state)
+            self._current_buffer = list(pending_state.get("buffer", []))
+        else:
+            self._current_buffer = []
+
+        self._current_records = sharded_records
+        records_iterator = iter(sharded_records)
+        try:
+            for record in records_iterator:
+                text = record.get(self.text_field)
+                if text is None:
+                    raise ValueError(f"Missing '{self.text_field}' in dataset record")
+                self._current_buffer.extend(self.tokenizer(text)["input_ids"])
+                while len(self._current_buffer) >= self.block_size:
+                    block = self._current_buffer[: self.block_size]
+                    del self._current_buffer[: self.block_size]
+                    yield {
+                        "input_ids": torch.tensor(block, dtype=torch.long),
+                        "labels": torch.tensor(block, dtype=torch.long),
+                    }
+        finally:
+            close = getattr(records_iterator, "close", None)
+            if callable(close):
+                close()
+
+    def streaming_state_dict(self) -> Optional[Dict]:
+        """Return the exact next-token position for checkpointing this rank."""
+        if self._current_records is None:
+            # With Accelerate's DataLoaderDispatcher only rank zero consumes the
+            # underlying iterable; the other ranks receive broadcast batches.
+            return None
+        state_dict = getattr(self._current_records, "state_dict", None)
+        if not callable(state_dict):
+            raise RuntimeError(
+                "The streaming dataset does not support state_dict(); exact resume "
+                "without replay is unavailable."
+            )
+        rank, world_size = _distributed_info()
+        return {
+            "version": 1,
+            "rank": rank,
+            "world_size": world_size,
+            "block_size": self.block_size,
+            "text_field": self.text_field,
+            "records_state": state_dict(),
+            "buffer": list(self._current_buffer),
+        }
+
+    def load_streaming_state_dict(self, state: Dict) -> None:
+        """Stage a per-rank streaming position for the next iterator."""
+        rank, world_size = _distributed_info()
+        if state.get("version") != 1:
+            raise ValueError(f"Unsupported streaming state version: {state.get('version')}")
+        if state.get("rank") != rank or state.get("world_size") != world_size:
+            raise ValueError(
+                "Streaming checkpoint topology mismatch: "
+                f"saved rank/world_size={state.get('rank')}/{state.get('world_size')}, "
+                f"current={rank}/{world_size}."
+            )
+        if state.get("block_size") != self.block_size:
+            raise ValueError(
+                "Streaming checkpoint block-size mismatch: "
+                f"saved={state.get('block_size')}, current={self.block_size}."
+            )
+        if state.get("text_field") != self.text_field:
+            raise ValueError(
+                "Streaming checkpoint text-field mismatch: "
+                f"saved={state.get('text_field')!r}, current={self.text_field!r}."
+            )
+        self._pending_streaming_state = state
+
+    def close(self) -> None:
+        """Close partially-consumed streaming iterators deterministically."""
+        for iterator in tuple(self._active_iterators):
+            iterator.close()
 
 
 def load_lm_datasets(data_args, training_args, tokenizer):
@@ -128,13 +213,36 @@ def load_hf_lm_datasets(data_args, training_args, tokenizer):
             "datasets is required for --dataset_name based large-model training"
         ) from exc
 
-    dataset_kwargs = {
-        "path": data_args.dataset_name,
-        "name": data_args.dataset_config_name,
-        "split": data_args.dataset_split,
-        "streaming": data_args.streaming,
-        "cache_dir": training_args.cache_dir,
-    }
+    local_data_files = _resolve_local_parquet_files(
+        data_args.dataset_name,
+        data_args.dataset_config_name,
+    )
+    if local_data_files is not None:
+        # `load_dataset(local_repo_root, name=...)` only infers formats from
+        # files directly below the root and does not follow FineWeb-Edu's
+        # sample/<size> nesting. Use the Parquet builder with an explicit,
+        # stable file order so streaming and checkpoint cursors stay local.
+        dataset_kwargs = {
+            "path": "parquet",
+            "data_files": {data_args.dataset_split: local_data_files},
+            "split": data_args.dataset_split,
+            "streaming": data_args.streaming,
+            "cache_dir": training_args.cache_dir,
+        }
+        rank, _ = _distributed_info()
+        if rank == 0:
+            print(
+                f"Loading {len(local_data_files)} local Parquet files from "
+                f"{data_args.dataset_name} ({data_args.dataset_config_name})."
+            )
+    else:
+        dataset_kwargs = {
+            "path": data_args.dataset_name,
+            "name": data_args.dataset_config_name,
+            "split": data_args.dataset_split,
+            "streaming": data_args.streaming,
+            "cache_dir": training_args.cache_dir,
+        }
     dataset_kwargs = {key: value for key, value in dataset_kwargs.items() if value is not None}
     dataset = load_dataset(**dataset_kwargs)
 
@@ -175,7 +283,39 @@ def load_hf_lm_datasets(data_args, training_args, tokenizer):
     )
 
 
-def _iter_sharded_records(records):
+def _resolve_local_parquet_files(
+    dataset_name: Optional[str],
+    dataset_config_name: Optional[str],
+) -> Optional[List[str]]:
+    """Return deterministically ordered Parquet files for a local HF repo."""
+    if dataset_name is None:
+        return None
+    dataset_root = Path(dataset_name).expanduser()
+    if not dataset_root.is_dir():
+        return None
+
+    if dataset_config_name is None or dataset_config_name == "default":
+        pattern = "data/*/*.parquet"
+    elif dataset_config_name.startswith("sample-"):
+        sample_size = dataset_config_name.removeprefix("sample-")
+        pattern = f"sample/{sample_size}/*.parquet"
+    elif dataset_config_name.startswith("CC-MAIN-"):
+        pattern = f"data/{dataset_config_name}/*.parquet"
+    else:
+        raise ValueError(
+            "Unsupported local FineWeb-Edu config "
+            f"{dataset_config_name!r} for {dataset_root}"
+        )
+
+    parquet_files = sorted(dataset_root.glob(pattern))
+    if not parquet_files:
+        raise FileNotFoundError(
+            f"No local Parquet files matched {dataset_root / pattern}"
+        )
+    return [str(path) for path in parquet_files]
+
+
+def _shard_records(records):
     rank, world_size = _distributed_info()
     worker = torch.utils.data.get_worker_info()
     worker_id = 0 if worker is None else worker.id
@@ -185,15 +325,39 @@ def _iter_sharded_records(records):
 
     shard = getattr(records, "shard", None)
     if callable(shard):
-        yield from records.shard(num_shards=num_shards, index=shard_index)
-        return
+        return records.shard(num_shards=num_shards, index=shard_index)
 
-    for idx, record in enumerate(records):
-        if idx % num_shards == shard_index:
-            yield record
+    return _ModuloShardedRecords(records, num_shards, shard_index)
+
+
+class _ModuloShardedRecords:
+    """Fallback sharding for iterables without Hugging Face's shard method."""
+
+    def __init__(self, records, num_shards: int, shard_index: int):
+        self.records = records
+        self.num_shards = num_shards
+        self.shard_index = shard_index
+
+    def __iter__(self):
+        iterator = iter(self.records)
+        try:
+            for idx, record in enumerate(iterator):
+                if idx % self.num_shards == self.shard_index:
+                    yield record
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                close()
 
 
 def _distributed_info() -> Tuple[int, int]:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return torch.distributed.get_rank(), torch.distributed.get_world_size()
-    return 0, 1
+    return int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
+
+
+def close_lm_dataset(dataset) -> None:
+    """Release resources held by an iterable LM dataset, if any."""
+    close = getattr(dataset, "close", None)
+    if callable(close):
+        close()

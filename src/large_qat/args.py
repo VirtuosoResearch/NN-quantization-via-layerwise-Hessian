@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -31,6 +32,27 @@ class LargeModelArguments:
         metadata={"help": "Optional final model output directory."},
     )
     w_bits: int = field(default=4)
+    a_bits: int = field(
+        default=16,
+        metadata={
+            "help": (
+                "Activation bit width used by QuEST and optional STE W/A QAT. "
+                "The default 16 leaves activations unquantized."
+            )
+        },
+    )
+    quest_hadamard_block_size: int = field(
+        default=128,
+        metadata={"help": "Power-of-two block size for QuEST Hadamard transforms."},
+    )
+    quest_weight_trust: Optional[float] = field(
+        default=None,
+        metadata={"help": "Optional QuEST weight trust threshold in standard deviations."},
+    )
+    quest_activation_trust: Optional[float] = field(
+        default=None,
+        metadata={"help": "Optional QuEST activation trust threshold in standard deviations."},
+    )
     contain_weight_clip_val: bool = field(
         default=False,
         metadata={"help": "Set for checkpoints already containing WinQ clip values."},
@@ -83,6 +105,15 @@ class LargeTrainingArguments(transformers.TrainingArguments):
         default=None,
         metadata={"help": "Checkpoint directory passed to Trainer.train(...)."},
     )
+    resume_streaming_state: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Restore the checkpoint's exact streaming cursor. Disable when "
+                "intentionally changing distributed topology for diagnostics."
+            )
+        },
+    )
     auto_resume: bool = field(
         default=True,
         metadata={
@@ -92,11 +123,94 @@ class LargeTrainingArguments(transformers.TrainingArguments):
             )
         },
     )
+    save_final_model: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Save the final model after training. Disable for short smoke tests "
+                "that only need to verify the training path."
+            )
+        },
+    )
+    track_qweight_jumps: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Track sampled W and Q(W) changes after adjacent optimizer steps. "
+                "Only world-process zero performs this diagnostic."
+            )
+        },
+    )
+    qweight_jump_start_step: int = field(
+        default=0,
+        metadata={"help": "First global step retained as the baseline snapshot."},
+    )
+    qweight_jump_interval: int = field(
+        default=1,
+        metadata={"help": "Optimizer-step interval between jump snapshots."},
+    )
+    qweight_jump_stop_after_steps: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "Stop training after this many steps beyond qweight_jump_start_step. "
+                "Zero leaves the normal Trainer stopping condition unchanged."
+            )
+        },
+    )
+    qweight_jump_samples_per_layer: int = field(
+        default=65536,
+        metadata={
+            "help": (
+                "Deterministic samples per quantized layer. Use 0 for all weights "
+                "only when host-memory and transfer cost is acceptable."
+            )
+        },
+    )
+    qweight_jump_include_regex: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional regex selecting quantized module names."},
+    )
+    qweight_jump_log_by_layer: bool = field(
+        default=False,
+        metadata={"help": "Include per-layer metrics in the diagnostic JSONL."},
+    )
+    qweight_jump_output_file: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Defaults to OUTPUT_DIR/qweight_jump_metrics.jsonl."
+        },
+    )
 
-    # Use the same baseline surface as the small-model path.
+    # Large-model QAT baseline and method-specific training parameters.
     qat_baseline: str = field(
         default="winq",
-        metadata={"choices": ["ste", "quest", "cage", "winq"]},
+        metadata={"choices": ["ste", "quest", "cage", "winq", "cpjs"]},
+    )
+    cpjs_gamma: float = field(
+        default=1.0,
+        metadata={"help": "Curvature penalty strength gamma for CPJS."},
+    )
+    cpjs_eps: float = field(
+        default=1e-8,
+        metadata={"help": "Numerical-stability constant eps for CPJS."},
+    )
+    cpjs_granularity: str = field(
+        default="layer",
+        metadata={
+            "help": "CPJS secant granularity.",
+            "choices": ["layer", "group"],
+        },
+    )
+    cpjs_group_size: int = field(
+        default=128,
+        metadata={
+            "help": "CPJS group size along each linear layer's input dimension."
+        },
+    )
+    cpjs_beta: float = field(
+        default=0.9,
+        metadata={"help": "EMA decay for the group-wise CPJS secant states."},
     )
     cage_lambda: float = field(default=0.1)
     cage_silence_ratio: float = field(default=0.9)
@@ -106,6 +220,17 @@ class LargeTrainingArguments(transformers.TrainingArguments):
     )
     winq_reinit_steps: int = field(default=200)
     winq_reinit_alpha: float = field(default=0.2)
+    winq_ste_checkpoint_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Full STE Trainer checkpoint used to start a new WinQ run. The "
+                "checkpoint's model/optimizer/scheduler/global step are restored, "
+                "then one WinQ interpolation is applied before training continues. "
+                "An existing checkpoint in output_dir takes precedence on restart."
+            )
+        },
+    )
     winq_noise_sigma: float = field(default=0.0)
     winq_clip_noise_sigma: float = field(default=0.0)
     winq_noise_location: str = field(
@@ -127,12 +252,56 @@ def parse_large_args():
         raise ValueError(
             "--train_jsonl or --dataset_name is required when --do_train is enabled"
         )
-    if training_args.qat_baseline not in {"ste", "quest", "cage", "winq"}:
+    if training_args.qat_baseline not in {"ste", "quest", "cage", "winq", "cpjs"}:
         raise ValueError(f"Unknown QAT baseline: {training_args.qat_baseline}")
+    if training_args.qat_baseline == "cpjs":
+        if training_args.cpjs_gamma < 0:
+            raise ValueError("--cpjs_gamma must be non-negative")
+        if not math.isfinite(training_args.cpjs_gamma):
+            raise ValueError("--cpjs_gamma must be finite")
+        if training_args.cpjs_eps <= 0 or not math.isfinite(training_args.cpjs_eps):
+            raise ValueError("--cpjs_eps must be finite and positive")
+        if training_args.cpjs_granularity not in {"layer", "group"}:
+            raise ValueError("--cpjs_granularity must be layer or group")
+        if training_args.cpjs_group_size <= 0:
+            raise ValueError("--cpjs_group_size must be positive")
+        if (
+            not math.isfinite(training_args.cpjs_beta)
+            or not 0 < training_args.cpjs_beta < 1
+        ):
+            raise ValueError("--cpjs_beta must be finite and in (0, 1)")
     if training_args.cage_schedule not in {"linear_ramp", "constant"}:
         raise ValueError(f"Unknown CAGE schedule: {training_args.cage_schedule}")
     if training_args.winq_noise_location not in {"none", "pre", "post", "both"}:
         raise ValueError(f"Unknown WinQ noise location: {training_args.winq_noise_location}")
+    if training_args.winq_ste_checkpoint_path and training_args.qat_baseline != "winq":
+        raise ValueError("--winq_ste_checkpoint_path requires --qat_baseline winq")
+    if training_args.qat_baseline == "quest":
+        if model_args.w_bits not in range(1, 9):
+            raise ValueError("QuEST requires --w_bits between 1 and 8")
+        if not (model_args.a_bits in range(1, 9) or model_args.a_bits == 16):
+            raise ValueError(
+                "QuEST requires --a_bits between 1 and 8, or 16 to disable "
+                "activation quantization"
+            )
+        block_size = model_args.quest_hadamard_block_size
+        if block_size <= 0 or block_size & (block_size - 1):
+            raise ValueError("--quest_hadamard_block_size must be a power of two")
+    if training_args.qat_baseline == "ste" and not (
+        model_args.a_bits in range(1, 9) or model_args.a_bits == 16
+    ):
+        raise ValueError(
+            "STE requires --a_bits between 1 and 8, or 16 to disable "
+            "activation quantization"
+        )
+    if training_args.qweight_jump_start_step < 0:
+        raise ValueError("--qweight_jump_start_step must be non-negative")
+    if training_args.qweight_jump_interval <= 0:
+        raise ValueError("--qweight_jump_interval must be positive")
+    if training_args.qweight_jump_stop_after_steps < 0:
+        raise ValueError("--qweight_jump_stop_after_steps must be non-negative")
+    if training_args.qweight_jump_samples_per_layer < 0:
+        raise ValueError("--qweight_jump_samples_per_layer must be non-negative")
     return model_args, data_args, training_args
 
 

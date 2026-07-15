@@ -31,6 +31,11 @@ def _load_quantized_model(
     base_model_name_or_path: str,
     checkpoint_dir: str,
     w_bits: int,
+    a_bits: Optional[int],
+    qat_baseline: Optional[str],
+    quest_hadamard_block_size: Optional[int],
+    quest_weight_trust: Optional[float],
+    quest_activation_trust: Optional[float],
     dtype: torch.dtype,
     cache_dir: Optional[str],
 ):
@@ -42,11 +47,35 @@ def _load_quantized_model(
     class _Args:
         pass
 
+    run_config = _load_run_config(checkpoint_dir)
+    saved_model_args = run_config.get("model_args", {})
+    saved_training_args = run_config.get("training_args", {})
+
     model_args = _Args()
     model_args.w_bits = w_bits
-    model_args.share_embedding = _load_share_embedding(checkpoint_dir)
+    model_args.a_bits = int(
+        a_bits if a_bits is not None else saved_model_args.get("a_bits", 4)
+    )
+    model_args.quest_hadamard_block_size = int(
+        quest_hadamard_block_size
+        if quest_hadamard_block_size is not None
+        else saved_model_args.get("quest_hadamard_block_size", 128)
+    )
+    model_args.quest_weight_trust = (
+        quest_weight_trust
+        if quest_weight_trust is not None
+        else saved_model_args.get("quest_weight_trust")
+    )
+    model_args.quest_activation_trust = (
+        quest_activation_trust
+        if quest_activation_trust is not None
+        else saved_model_args.get("quest_activation_trust")
+    )
+    model_args.share_embedding = bool(saved_model_args.get("share_embedding", False))
     training_args = _Args()
-    training_args.qat_baseline = "winq"
+    training_args.qat_baseline = (
+        qat_baseline or saved_training_args.get("qat_baseline") or "winq"
+    )
     training_args.winq_noise_sigma = 0.0
     training_args.winq_noise_location = "none"
     training_args.winq_freeze_noise = False
@@ -103,13 +132,18 @@ def _load_quantized_model(
     return model
 
 
-def _load_share_embedding(checkpoint_dir: str) -> bool:
-    run_config_path = Path(checkpoint_dir).parent / "large_run_config.json"
-    if not run_config_path.exists():
-        return False
-    with run_config_path.open(encoding="utf-8") as handle:
-        run_config = json.load(handle)
-    return bool(run_config.get("model_args", {}).get("share_embedding", False))
+def _load_run_config(checkpoint_dir: str) -> dict:
+    checkpoint_path = Path(checkpoint_dir)
+    candidates = (
+        checkpoint_path / "large_run_config.json",
+        checkpoint_path.parent / "large_run_config.json",
+        checkpoint_path.parent.parent / "large_run_config.json",
+    )
+    for run_config_path in candidates:
+        if run_config_path.exists():
+            with run_config_path.open(encoding="utf-8") as handle:
+                return json.load(handle)
+    return {}
 
 
 def main(
@@ -117,6 +151,11 @@ def main(
     model_preset: Optional[str] = None,
     base_model_name_or_path: Optional[str] = None,
     w_bits: int = 4,
+    a_bits: Optional[int] = None,
+    qat_baseline: Optional[str] = None,
+    quest_hadamard_block_size: Optional[int] = None,
+    quest_weight_trust: Optional[float] = None,
+    quest_activation_trust: Optional[float] = None,
     tasks: str = ",".join(DOWNSTREAM_EVAL_TASKS),
     output_path: Optional[str] = None,
     cache_dir: Optional[str] = None,
@@ -133,6 +172,11 @@ def main(
         base_model_name_or_path=base_model,
         checkpoint_dir=checkpoint_dir,
         w_bits=w_bits,
+        a_bits=a_bits,
+        qat_baseline=qat_baseline,
+        quest_hadamard_block_size=quest_hadamard_block_size,
+        quest_weight_trust=quest_weight_trust,
+        quest_activation_trust=quest_activation_trust,
         dtype=dtype,
         cache_dir=cache_dir,
     )

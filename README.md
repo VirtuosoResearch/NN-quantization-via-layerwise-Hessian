@@ -2,8 +2,10 @@
 
 This repository has two QAT training paths and one shared algorithm layer.
 The small-model path is centered on QuEST. The large-model path uses Hugging
-Face LLaMA checkpoints, WinQ weight QAT linears, JSONL text packing, and the
-`Trainer` loop. QuEST's `gemm-quest` kernels are intentionally not included.
+Face decoder-LM checkpoints, JSONL/Hugging Face text packing, and the `Trainer`
+loop, with separate QuEST W/A Hadamard-trust, STE W/A, and WinQ weight-QAT
+linears.
+QuEST's inference-only `gemm-quest` kernels are intentionally not included.
 
 ```text
 src/algorithms/       shared CAGE correction and WinQ reinitialization
@@ -17,18 +19,29 @@ src/large_qat/        large-model JSONL data, Trainer callback, HF adapters
 
 ## Shared Algorithms
 
-Both entrypoints accept the same QAT baseline selector:
+The two entrypoints share the standard QAT baseline selectors:
 
 - `--qat-baseline ste` keeps standard STE QAT without extra shared post-step
   algorithms. In the small-model path it defaults unspecified weight and
   activation quantizers to `STEQuantizer`.
-- `--qat-baseline quest` keeps the base QAT training path without extra
-  shared post-step algorithms while the small-model quantizer flags select
-  QuEST quantizers such as `HadamardTrustQuantizer`.
+- `--qat-baseline quest` uses QuEST quantizers without extra shared post-step
+  algorithms. On `large_main.py`, this selects 128-wide block Hadamard
+  normalization, MSE-optimal W/A quantization, and the trust gradient.
 - `--qat-baseline cage` adds CAGE correction
   `W <- W - lr * lambda * (W - Q(W))`.
 - `--qat-baseline winq` adds WinQ-style interpolation
   `W <- alpha * W + (1 - alpha) * Q(W)`.
+- On `large_main.py`, `--qat-baseline cpjs` defaults to one secant curvature
+  estimate and one gradient multiplier per quantized weight matrix, applied
+  before global gradient clipping. The previous weight/gradient pair and
+  secant state are stored in `cpjs_state.pt` for checkpoint continuation.
+
+Layer-wise CPJS defaults to `--cpjs_granularity layer --cpjs_gamma 1.0` and
+normalizes its penalty with the whole matrix's L2 gradient norm.
+The experimental group variant remains available with
+`--cpjs_granularity group --cpjs_group_size 128 --cpjs_beta 0.9`. Logs include
+the raw and positive-only mean curvature, mean/minimum multiplier,
+zero-multiplier fraction, and negative-curvature fraction.
 
 The algorithms use adapters over modules exposing `weight` and
 `quantized_weight()`, so QuEST `QuantizedLinear` and large-path WinQ
@@ -241,6 +254,161 @@ Do not set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` for spectrum runs
 on this setup. If plotting fails because `matplotlib` is missing, JSON and PT
 outputs are still written.
 
+## Post-hoc QAT checkpoint dynamics
+
+`src/analyze_qweight_checkpoint_dynamics.py` compares existing large-QAT
+checkpoints without loading the model or modifying training. It reports latent
+weight displacement, quantized-weight displacement, and discrete quantization
+code changes, both with each checkpoint's learned clip values and with the
+earlier checkpoint's clip values held fixed.
+
+It also records `Q(W)-W` quantization error and distance from every latent
+weight to its nearest quantization decision boundary. To keep outputs compact,
+per-weight boundary distances are aggregated into global/per-layer mean and RMS
+values plus fractions within `0.01`, `0.05`, and `0.1` times the row-wise
+quantization scale `alpha`.
+
+Submit the default late-stage STE analysis from the login node:
+
+```bash
+sbatch src/scripts/submit_qweight_checkpoint_dynamics.sh
+```
+
+Override the experiment and number of final adjacent checkpoint pairs as needed:
+
+```bash
+EXPERIMENT_DIR=./exps/large-llama-3-1b-cpjs-layer-l2-w2a16-gamma1.0 \
+LAST_N_PAIRS=5 \
+sbatch src/scripts/submit_qweight_checkpoint_dynamics.sh
+```
+
+For explicit checkpoints, invoke the Python script inside a compute job:
+
+```bash
+python src/analyze_qweight_checkpoint_dynamics.py \
+  --experiment_dir ./exps/large-llama-3-1b-ste-w2 \
+  --checkpoint_steps 60000,62000,64000,66000 \
+  --device cpu \
+  --plot
+```
+
+Outputs are written under
+`EXPERIMENT_DIR/qweight_checkpoint_dynamics/`: `checkpoint_pairs.csv` contains
+global metrics, `checkpoint_layers.csv` contains per-layer metrics, and the JSON
+file contains both plus interpretation metadata. The key comparison is
+`weight_relative_delta` versus `quantized_relative_delta`, together with
+`fixed_clip_code_transition_rate`. A large fixed-clip transition rate while
+latent `W` moves little supports the boundary-crossing hypothesis.
+`quantization_error_relative_{a,b}` measures the relative quantization error,
+while `normalized_boundary_distance_mean_{a,b}` and
+`boundary_fraction_within_0p01_alpha_{a,b}` show how tightly latent weights
+cluster around code-change thresholds.
+
+Checkpoint endpoint comparisons cannot observe code changes that reverse before
+the next checkpoint. Therefore `*_per_step_lower_bound` is only a lower bound,
+not an estimate of the true per-step jump frequency; closely spaced existing
+checkpoints give a stronger diagnostic.
+
+### Quantization bin-center distribution
+
+`src/analyze_quantization_bin_distribution.py` produces the two-panel latent
+weight/bin-center diagnostic for a large-QAT checkpoint. Because the quantizer
+uses one scale per output row, the left histogram uses `W / alpha` and overlays
+the corresponding normalized reconstruction levels. The right histogram uses
+the signed residual `(Q(W) - W) / qstep`; values near zero are close to bin
+centers. For non-saturated interior cells, values near `-0.5` or `0.5` are close
+to code-change boundaries. The JSON near-boundary metrics use the exact decision
+thresholds, including for saturated outer cells.
+
+The analysis reads every matched weight one layer at a time. It writes a global
+PNG, exact global/per-layer histogram CSVs, and a JSON summary with near-center
+and near-boundary fractions. For a single layer, pass `INCLUDE_REGEX`; set
+`PLOT_PER_LAYER=1` to additionally create one PNG per matched layer.
+
+```bash
+EXPERIMENT_NAME=large-llama-3-1b-ste-w4a16 \
+CHECKPOINT_STEPS="2000 10000 18000" \
+INCLUDE_REGEX='model.layers.2.mlp.down_proj$' \
+sbatch src/submit/submit_quantization_bin_distribution.sh
+```
+
+Each checkpoint is written separately under
+`RESULTS_ROOT/EXPERIMENT_NAME/checkpoint-STEP/`; `RESULTS_ROOT` defaults to
+`./results/quantization_bin_distribution`.
+
+The Python entry point can also be used inside an allocated compute job:
+
+```bash
+python src/analyze_quantization_bin_distribution.py \
+  --checkpoint /path/to/checkpoint-20000 \
+  --include_regex 'model.layers.2.mlp.down_proj$' \
+  --plot_per_layer
+```
+
+### Adjacent-step jump diagnostic from a checkpoint
+
+To test literal optimizer-step transitions, resume a full Trainer checkpoint
+for a short window and sample each quantized layer after every optimizer step:
+
+```bash
+BASE_STEP=34000 EXTRA_STEPS=20 \
+sbatch src/scripts/submit_large_ste_jump_tracking.sh
+```
+
+The submission file must be launched with `sbatch`, not `bash`. Directly
+executing it as a shell script ignores all `#SBATCH` GPU requests and makes
+multiple torchrun ranks collide on the same visible GPU; the script now rejects
+that situation before model startup.
+
+There are two launch surfaces:
+
+- `submit_large_ste_jump_tracking.sh` is the strict four-GPU Slurm submission.
+  It keeps batch size 12, gradient accumulation 2, world size 4, and restores
+  the exact per-rank streaming cursor.
+- `run_large_ste_jump_tracking_single_gpu.sh` runs inside an already allocated
+  interactive one-GPU compute shell. It defaults to batch size 1 and gradient
+  accumulation 1, restores model/optimizer/scheduler/rank-0 RNG, but deliberately
+  uses new streaming batches because a four-rank cursor cannot be mapped exactly
+  onto one rank.
+
+Example interactive invocation:
+
+```bash
+BASE_STEP=34000 EXTRA_STEPS=20 \
+bash src/scripts/run_large_ste_jump_tracking_single_gpu.sh
+```
+
+The source defaults to
+`exps/large-llama-3-1b-ste-w2a2/checkpoint-${BASE_STEP}`. Override `A_BITS`,
+`SOURCE_CHECKPOINT`, `SAMPLES_PER_LAYER`, or `INCLUDE_REGEX` in the environment
+when needed. The source checkpoint must contain optimizer/scheduler state,
+`streaming_state_complete.json`, and one `streaming_state_rank*.pt` per rank.
+The diagnostic preserves the original `max_steps=240000` scheduler horizon and
+uses a callback to stop after `EXTRA_STEPS`; changing Trainer `max_steps` to a
+short horizon would change the cosine schedule. The updated trainer restores
+the exact per-rank streaming cursor and token buffer, then internally disables
+Trainer data replay to avoid advancing the restored stream twice.
+
+Strict results default to
+`exps/large-llama-3-1b-ste-w2a2-jumps-from${BASE_STEP}-strict/`; interactive
+results include `single-gpu-bs${PER_DEVICE_BATCH_SIZE}-ga${GRADIENT_ACCUMULATION_STEPS}`
+in the directory name.
+The job also writes `qweight_jump_metrics.csv` and `qweight_jump_metrics.png`
+after training finishes.
+Important fields include:
+
+- `transition_rate`: sampled adjacent-step quantization-code change rate;
+- `fixed_alpha_transition_rate`: code changes after changing only W and holding
+  the previous step's alpha fixed; compare it with
+  `alpha_induced_code_disagreement_rate` to rule out scale-driven transitions;
+- `transition_mean_abs_dw` and `transition_mean_abs_dq`;
+- `transition_median_dq_over_dw`: median jump amplification on changed weights;
+- `transition_median_dw_over_qstep`: latent movement divided by the fixed local
+  quantization step (`alpha/2` for the repository's 2-bit quantizer);
+- `transition_fraction_dw_lt_0p01_qstep` and its `0p1`/`1` variants;
+- `transition_mean_prior_boundary_over_qstep`: pre-update boundary margin on
+  weights whose code changes.
+
 ## Outputs and Version Control
 
 Run all commands from the repository root.
@@ -271,24 +439,62 @@ add a small checked-in example elsewhere.
 
 ## Large Models
 
-The large path starts from a Hugging Face LLaMA checkpoint. It replaces LLaMA
-attention and MLP projection `nn.Linear` modules with WinQ QAT linears, and it
-reads JSONL files containing one `{"text": "..."}` record per line.
+The large path starts from Hugging Face decoder-LM checkpoints. It replaces
+LLaMA/Qwen-style attention and MLP projection `nn.Linear` modules with WinQ QAT
+linears. The large WinQ setting trains on FineWebEdu for a 20B-token target,
+typically configured as 240K steps, over these presets:
+
+| Preset | Hugging Face checkpoint |
+| --- | --- |
+| `llama-3-1b` | `meta-llama/Llama-3.2-1B` |
+| `llama-3-3b` | `meta-llama/Llama-3.2-3B` |
+| `qwen-3-1.7b` | `Qwen/Qwen3-1.7B` |
+| `qwen-3-0.6b` | `Qwen/Qwen3-0.6B` |
+
+Large-model STE supports activation fake quantization with an identity
+straight-through gradient. The standard helper uses `W_BITS` and `A_BITS` and
+writes to a distinct `large-${MODEL_PRESET}-ste-w${W_BITS}a${A_BITS}` directory:
 
 ```bash
-conda run -n qat python src/large_main.py \
-  --input_model_name_or_path meta-llama/Llama-3.2-1B \
-  --train_jsonl /path/train.jsonl \
-  --eval_jsonl /path/val.jsonl \
-  --output_dir ./exps/large-winq \
-  --output_model_dir ./exps/large-winq/final \
-  --do_train True --do_eval True \
+W_BITS=2 A_BITS=2 bash src/scripts/large_standard_finewebedu_train.sh
+```
+
+Pass `--a_bits 16` when invoking `large_main.py` directly to retain the legacy
+weight-only STE behavior.
+
+```bash
+torchrun --nnodes=1 --nproc_per_node=8 src/large_main.py \
+  --model_preset llama-3-1b \
+  --dataset_name HuggingFaceFW/fineweb-edu \
+  --dataset_split train \
+  --dataset_text_field text \
+  --streaming True \
+  --train_tokens 20000000000 \
+  --max_steps 240000 \
+  --output_dir ./exps/large-llama-3-1b-winq \
+  --output_model_dir ./exps/large-llama-3-1b-winq/final \
+  --do_train True --do_eval False \
   --bf16 True \
+  --fp16 False \
   --model_max_length 2048 \
-  --per_device_train_batch_size 2 \
+  --per_device_train_batch_size 8 \
+  --per_device_eval_batch_size 1 \
   --gradient_accumulation_steps 1 \
   --learning_rate 2e-5 \
-  --max_steps 2000 \
+  --weight_decay 0.0 \
+  --warmup_ratio 0.0 \
+  --lr_scheduler_type cosine \
+  --logging_steps 1 \
+  --report_to wandb \
+  --wandb_project NN-quantization-large \
+  --run_name large-llama-3-1b-finewebedu-winq-w2-bs64 \
+  --save_strategy steps \
+  --save_steps 2000 \
+  --save_total_limit 3 \
+  --auto_resume True \
+  --tf32 False \
+  --gradient_checkpointing False \
+  --share_embedding True \
   --w_bits 2 \
   --qat_baseline winq \
   --winq_reinit_steps 200 \
@@ -298,8 +504,89 @@ conda run -n qat python src/large_main.py \
   --winq_noise_location pre
 ```
 
+This example uses global batch size 64 with 8 GPUs:
+`per_device_train_batch_size=64/(8*1)=8`. For a different number of GPUs, either
+adjust `per_device_train_batch_size` manually or use the helper script. To train
+from an STE checkpoint, use:
+
+```bash
+NUM_GPUS=8 PER_DEVICE_BATCH_SIZE=8 SAVE_STEPS=2000 \
+STE_CHECKPOINT_STEP=18000 bash src/scripts/large_winq_finewebedu_train.sh
+```
+
+The helper restores the STE model, optimizer, scheduler, RNG, and global step,
+applies one interpolation `W <- alpha * W + (1 - alpha) * Q(W)`, and then
+continues to `MAX_STEPS`. Override `STE_CHECKPOINT_PATH` to select a checkpoint
+outside the default `exps/large-${MODEL_PRESET}-ste-w${W_BITS}/checkpoint-${STE_CHECKPOINT_STEP}`
+location. If the WinQ output directory already contains a checkpoint, that
+checkpoint takes precedence and startup interpolation is not repeated.
+
+After training, run downstream evaluation separately:
+
+```bash
+bash src/scripts/large_winq_downstream_eval.sh
+```
+
 For large-model CAGE, keep the same large entrypoint and switch to:
 
 ```bash
 --qat_baseline cage --cage_lambda 0.1 --cage_silence_ratio 0.9
 ```
+
+### Full QuEST on `large_main.py`
+
+The large QuEST path applies the official `HalfHadamardTrustQuantizer`
+mathematics to the weights and, for A1--A8, the activations of each
+attention/MLP projection. A16 keeps activations unquantized in BF16/FP16 but
+still rotates them into the weight quantizer's Hadamard basis, and therefore
+performs weight-only QuEST QAT. The repository uses the fast Hadamard CUDA
+extension instead of materializing the official reference implementation's
+dense block-diagonal matrix. It is fake-quantized training: the quantized
+operands use QuEST forward values and trust gradients, while the low-bit
+`gemm-quest` inference kernel is not used by the Hugging Face trainer.
+
+Submit the W2A16 Llama-3.2-1B setting (4 B200 GPUs, effective batch size 96):
+
+```bash
+sbatch src/scripts/submit_large_quest.sh
+```
+
+The submission script calls `src/scripts/large_quest_finewebedu_train.sh` and
+writes to `exps/large-llama-3-1b-quest-w2a16`. Override `W_BITS`, `A_BITS`, or
+`QUEST_HADAMARD_BLOCK_SIZE` through the helper environment when needed. The
+default block size of 128 matches the official QuEST training setup.
+
+Evaluate a final QuEST checkpoint with the same W/A construction:
+
+```bash
+conda run -n qat python src/large_eval.py \
+  --checkpoint_dir ./exps/large-llama-3-1b-quest-w2a16/final \
+  --model_preset llama-3-1b \
+  --w_bits 2 \
+  --a_bits 16 \
+  --qat_baseline quest \
+  --bf16 True \
+  --output_path ./exps/large-llama-3-1b-quest-w2a16/downstream_eval_results.json
+```
+
+For checkpoints produced by this code, `large_eval.py` can also infer the
+QuEST baseline, activation bits, block size, and trust overrides from
+`large_run_config.json`; the explicit arguments above make the reconstruction
+unambiguous.
+
+After training, evaluate the quantized model on WikiText2 and the eight QA
+tasks ARC-easy, ARC-challenge, BoolQ, PIQA, SIQA, HellaSwag, OBQA, and
+WinoGrande:
+
+```bash
+conda run -n qat python src/large_eval.py \
+  --checkpoint_dir ./exps/large-llama-3-1b-winq/final \
+  --model_preset llama-3-1b \
+  --w_bits 2 \
+  --bf16 True \
+  --output_path ./exps/large-llama-3-1b-winq/downstream_eval_results.json
+```
+
+For local debugging, the large trainer still accepts JSONL files containing one
+`{"text": "..."}` record per line through `--train_jsonl` and optional
+`--eval_jsonl`.
