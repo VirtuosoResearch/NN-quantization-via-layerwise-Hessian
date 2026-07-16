@@ -309,6 +309,30 @@ the next checkpoint. Therefore `*_per_step_lower_bound` is only a lower bound,
 not an estimate of the true per-step jump frequency; closely spaced existing
 checkpoints give a stronger diagnostic.
 
+For the W1/W2 central-boundary mechanism, one CPU job can compare all retained
+checkpoints for W1, W2, and W4 sequentially:
+
+```bash
+sbatch src/submit/submit_central_code_flip_dynamics.sh
+```
+
+The same script can be invoked with `bash` inside an interactive Slurm
+allocation. By default it discovers checkpoints from step 2000 through 18000;
+set `CHECKPOINT_STEPS="2000 4000 6000"` to choose explicit endpoints. Results
+are written to `results/central_code_flip_dynamics/EXPERIMENT/`.
+
+`central_code_sign_flip_rate` measures endpoint sign changes in `Q(W)`, while
+`zero_crossing_without_code_change_fraction` measures latent sign crossings
+absorbed without a code change (especially the W4 zero bin).
+`central_flip_quantized_delta_energy_per_weight` measures the physical
+squared `Q(W)` jump contributed by central flips, and its `fixed_clip_` version
+holds the earlier clip value fixed. `checkpoint_layer_groups.csv` summarizes
+the mean, standard deviation, coefficient of variation, minimum, and maximum
+across all layers, within each projection type, and within each transformer
+block. It also reports the conditional central-flip rate for weights that start
+within 0.01, 0.05, 0.1, or 0.5 quantization steps of zero and its enrichment
+over the unconditional flip rate.
+
 ### Quantization bin-center distribution
 
 `src/analyze_quantization_bin_distribution.py` produces the two-panel latent
@@ -499,9 +523,10 @@ torchrun --nnodes=1 --nproc_per_node=8 src/large_main.py \
   --qat_baseline winq \
   --winq_reinit_steps 200 \
   --winq_reinit_alpha 0.2 \
-  --winq_noise_sigma 1e-3 \
-  --winq_clip_noise_sigma 1e-3 \
-  --winq_noise_location pre
+  --winq_reinit_checkpoint_count 10 \
+  --winq_noise_sigma 0.0 \
+  --winq_clip_noise_sigma 0.0 \
+  --winq_noise_location none
 ```
 
 This example uses global batch size 64 with 8 GPUs:
@@ -517,9 +542,20 @@ STE_CHECKPOINT_STEP=18000 bash src/scripts/large_winq_finewebedu_train.sh
 The helper restores the STE model, optimizer, scheduler, RNG, and global step,
 applies one interpolation `W <- alpha * W + (1 - alpha) * Q(W)`, and then
 continues to `MAX_STEPS`. Override `STE_CHECKPOINT_PATH` to select a checkpoint
-outside the default `exps/large-${MODEL_PRESET}-ste-w${W_BITS}/checkpoint-${STE_CHECKPOINT_STEP}`
+outside the default `exps/large-${MODEL_PRESET}-ste-w${W_BITS}a${A_BITS}/checkpoint-${STE_CHECKPOINT_STEP}`
 location. If the WinQ output directory already contains a checkpoint, that
 checkpoint takes precedence and startup interpolation is not repeated.
+
+For a fresh STE-to-WinQ start, the source checkpoint is the pre-interpolation
+baseline. The next 10 optimizer steps are saved consecutively as
+`checkpoint-(START_STEP+1)` through `checkpoint-(START_STEP+10)`; afterward the
+normal `--save_steps` schedule resumes. These 10 diagnostic checkpoints are
+permanently retained in addition to `--save_total_limit`. The output directory's
+`winq_reinitialization.json` records the source path, interpolation alpha,
+planned checkpoint steps, and the steps successfully saved. On auto-resume,
+the remaining early checkpoints are still captured without repeating the
+interpolation. Set `WINQ_REINIT_CHECKPOINT_COUNT=0` in the helper environment,
+or `--winq_reinit_checkpoint_count 0` directly, to disable this behavior.
 
 After training, run downstream evaluation separately:
 

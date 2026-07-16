@@ -19,6 +19,13 @@ CHECKPOINT_ROOT=${CHECKPOINT_ROOT:-/scratch/zhang_zhens_neu/QAT/checkpoint}
 OUTPUT_ROOT=${OUTPUT_ROOT:-${CHECKPOINT_ROOT}}
 W_BITS=${W_BITS:-2}
 A_BITS=${A_BITS:-${W_BITS}}
+WEIGHT_QUANTIZER=${WEIGHT_QUANTIZER:-}
+if [[ -z "${WEIGHT_QUANTIZER}" ]]; then
+  case "${W_BITS}" in
+    0|2) WEIGHT_QUANTIZER=stretched_elastic ;;
+    *) WEIGHT_QUANTIZER=lsq ;;
+  esac
+fi
 CACHE_DIR=${CACHE_DIR:-${HF_HOME:-./dataset/.hf_cache}}
 DATASET_NAME=${DATASET_NAME:-${FINEWEB_EDU_LOCAL_DIR}}
 DATASET_CONFIG_NAME=${DATASET_CONFIG_NAME:-${FINEWEB_EDU_CONFIG}}
@@ -29,11 +36,11 @@ fi
 
 EFFECTIVE_BATCH_SIZE=$((PER_DEVICE_BATCH_SIZE * NUM_GPUS * GRADIENT_ACCUMULATION_STEPS))
 
-OUT_DIR="${OUTPUT_ROOT%/}/large-${MODEL_PRESET}-ste-w${W_BITS}a${A_BITS}"
+OUT_DIR=${OUT_DIR:-"${OUTPUT_ROOT%/}/large-${MODEL_PRESET}-ste-w${W_BITS}a${A_BITS}"}
 FINAL_DIR="${OUT_DIR}/final"
-RUN_NAME="large-${MODEL_PRESET}-finewebedu-ste-w${W_BITS}a${A_BITS}-bs${EFFECTIVE_BATCH_SIZE}"
+RUN_NAME=${RUN_NAME:-"large-${MODEL_PRESET}-finewebedu-ste-w${W_BITS}a${A_BITS}-bs${EFFECTIVE_BATCH_SIZE}"}
 
-echo "Training STE ${MODEL_PRESET} W${W_BITS}A${A_BITS}: per_device_batch=${PER_DEVICE_BATCH_SIZE}, num_gpus=${NUM_GPUS}, gradient_accumulation=${GRADIENT_ACCUMULATION_STEPS}, effective_batch=${EFFECTIVE_BATCH_SIZE}"
+echo "Training STE ${MODEL_PRESET} ${WEIGHT_QUANTIZER} W${W_BITS}A${A_BITS}: per_device_batch=${PER_DEVICE_BATCH_SIZE}, num_gpus=${NUM_GPUS}, gradient_accumulation=${GRADIENT_ACCUMULATION_STEPS}, effective_batch=${EFFECTIVE_BATCH_SIZE}"
 echo "Output directory: ${OUT_DIR}"
 echo "Dataset: ${DATASET_NAME} (${DATASET_CONFIG_NAME})"
 
@@ -73,5 +80,6 @@ torchrun --nnodes=1 --nproc_per_node="${NUM_GPUS}" src/large_main.py \
   --gradient_checkpointing False \
   --share_embedding True \
   --w_bits "${W_BITS}" \
+  --weight_quantizer "${WEIGHT_QUANTIZER}" \
   --a_bits "${A_BITS}" \
   --qat_baseline ste

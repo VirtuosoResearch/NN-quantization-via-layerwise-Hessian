@@ -10,6 +10,7 @@ from typing import Optional
 import torch
 
 from algorithms.adapters import iter_quantized_weight_handles
+from .quantization_scheme import STRETCHED_ELASTIC, expected_weight_quantizer
 
 
 SMALL_UPDATE_THRESHOLDS = (0.01, 0.1, 1.0)
@@ -19,6 +20,7 @@ SMALL_UPDATE_THRESHOLDS = (0.01, 0.1, 1.0)
 class _SampledLayer:
     represented_numel: int
     w_bits: int
+    weight_quantizer: str
     weight: torch.Tensor
     alpha: torch.Tensor
     quantized_weight: torch.Tensor
@@ -111,6 +113,9 @@ class QWeightJumpTracker:
                 continue
             module = handle.module
             w_bits = int(getattr(module, "w_bits"))
+            weight_quantizer = str(
+                getattr(module, "weight_quantizer", expected_weight_quantizer(w_bits))
+            )
             weight = handle.weight.detach()
             indices = _sample_indices(
                 weight.numel(), self.samples_per_layer, weight.device
@@ -125,11 +130,12 @@ class QWeightJumpTracker:
                 .clamp_min(1e-5)
             )
             code, q_weight, q_step, boundary = _sampled_quantizer_state(
-                sampled_weight, alpha, w_bits
+                sampled_weight, alpha, w_bits, weight_quantizer
             )
             snapshots[handle.name] = _SampledLayer(
                 represented_numel=weight.numel(),
                 w_bits=w_bits,
+                weight_quantizer=weight_quantizer,
                 weight=sampled_weight.cpu(),
                 alpha=alpha.cpu(),
                 quantized_weight=q_weight.cpu(),
@@ -157,14 +163,16 @@ def _sample_indices(numel: int, limit: int, device: torch.device) -> torch.Tenso
     )
 
 
-def _sampled_quantizer_state(weight, alpha, w_bits):
+def _sampled_quantizer_state(weight, alpha, w_bits, weight_quantizer=None):
+    if weight_quantizer is None:
+        weight_quantizer = expected_weight_quantizer(w_bits)
     normalized = weight / alpha
     if w_bits == 1:
         code = weight.sign().to(torch.int8)
         q_step = 2.0 * alpha
         q_weight = code.float() * alpha
         boundary = weight.abs()
-    elif w_bits in {0, 2}:
+    elif weight_quantizer == STRETCHED_ELASTIC and w_bits in {0, 2}:
         n_levels = 1.5 if w_bits == 0 else float(2 ** (w_bits - 1))
         shift = 0.0 if w_bits == 0 else 0.5
         code = torch.round(
@@ -184,9 +192,9 @@ def _sampled_quantizer_state(weight, alpha, w_bits):
                 torch.minimum((normalized + 0.5).abs(), (normalized - 0.5).abs()),
             )
         boundary = normalized_boundary * alpha
-    elif w_bits in {3, 4}:
-        qn = -(2 ** (w_bits - 1))
-        qp = 2 ** (w_bits - 1) - 1
+    elif w_bits in {0, 2, 3, 4}:
+        qn = -1 if w_bits == 0 else -(2 ** (w_bits - 1))
+        qp = 1 if w_bits == 0 else 2 ** (w_bits - 1) - 1
         code = torch.round(normalized).clamp(qn, qp).to(torch.int8)
         q_step = alpha
         q_weight = code.float() * alpha
@@ -231,7 +239,7 @@ def _compare_layer(before: _SampledLayer, now: _SampledLayer):
     dq = (now.quantized_weight - before.quantized_weight).abs()
     code_delta = (now.code.to(torch.int16) - before.code.to(torch.int16)).abs()
     fixed_code, _, _, _ = _sampled_quantizer_state(
-        now.weight, before.alpha, before.w_bits
+        now.weight, before.alpha, before.w_bits, before.weight_quantizer
     )
     fixed_code_delta = (
         fixed_code.to(torch.int16) - before.code.to(torch.int16)

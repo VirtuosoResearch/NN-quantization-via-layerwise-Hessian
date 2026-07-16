@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -12,6 +14,7 @@ from .jump_tracking import QWeightJumpTracker
 
 
 CPJS_STATE_NAME = "cpjs_state.pt"
+WINQ_REINIT_RECORD_NAME = "winq_reinitialization.json"
 
 
 class SharedQATAlgorithmCallback(TrainerCallback):
@@ -28,6 +31,58 @@ class SharedQATAlgorithmCallback(TrainerCallback):
         self.resume_from_checkpoint = resume_from_checkpoint
         self.controller: Optional[QATAlgorithmController] = None
         self.latest_stats: Dict[str, float] = {}
+        self.winq_reinit_start_step: Optional[int] = None
+        self.winq_reinit_checkpoint_steps = set()
+        self._winq_reinit_record: Optional[Dict[str, object]] = None
+
+    @property
+    def winq_reinit_record_path(self) -> Path:
+        return Path(self.training_args.output_dir) / WINQ_REINIT_RECORD_NAME
+
+    def _write_winq_reinit_record(self) -> None:
+        if self._winq_reinit_record is None:
+            return
+        destination = self.winq_reinit_record_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(f".{destination.name}.tmp-{os.getpid()}")
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(self._winq_reinit_record, handle, indent=2)
+        os.replace(temporary, destination)
+
+    def _restore_winq_reinit_record(self) -> None:
+        path = self.winq_reinit_record_path
+        if not path.is_file():
+            return
+        with path.open(encoding="utf-8") as handle:
+            record = json.load(handle)
+        if record.get("version") != 1:
+            raise ValueError(
+                f"Unsupported WinQ reinitialization record version in {path}: "
+                f"{record.get('version')}"
+            )
+        self._winq_reinit_record = record
+        self.winq_reinit_start_step = int(record["startup_global_step"])
+        self.winq_reinit_checkpoint_steps = {
+            int(step) for step in record["fine_grained_checkpoint_steps"]
+        }
+
+    def record_saved_winq_checkpoint(self, step: int) -> None:
+        if (
+            self._winq_reinit_record is None
+            or step not in self.winq_reinit_checkpoint_steps
+        ):
+            return
+        saved_steps = {
+            int(saved_step)
+            for saved_step in self._winq_reinit_record.get(
+                "saved_fine_grained_checkpoint_steps", []
+            )
+        }
+        saved_steps.add(int(step))
+        self._winq_reinit_record["saved_fine_grained_checkpoint_steps"] = sorted(
+            saved_steps
+        )
+        self._write_winq_reinit_record()
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs["model"]
@@ -68,16 +123,66 @@ class SharedQATAlgorithmCallback(TrainerCallback):
                     "Startup interpolation was requested without a WinQ controller"
                 )
             self.latest_stats = self.controller.winq.interpolate()
+            checkpoint_count = int(
+                self.training_args.winq_reinit_checkpoint_count
+            )
+            self.winq_reinit_start_step = int(state.global_step)
+            self.winq_reinit_checkpoint_steps = set(
+                range(
+                    self.winq_reinit_start_step + 1,
+                    self.winq_reinit_start_step + checkpoint_count + 1,
+                )
+            )
+            self._winq_reinit_record = {
+                "version": 1,
+                "source_checkpoint": str(Path(self.resume_from_checkpoint).resolve()),
+                "startup_global_step": self.winq_reinit_start_step,
+                "interpolation_alpha": float(self.training_args.winq_reinit_alpha),
+                "fine_grained_checkpoint_count": checkpoint_count,
+                "fine_grained_checkpoint_steps": sorted(
+                    self.winq_reinit_checkpoint_steps
+                ),
+                "saved_fine_grained_checkpoint_steps": [],
+                "regular_save_steps": float(self.training_args.save_steps),
+            }
+            if state.is_world_process_zero:
+                self._write_winq_reinit_record()
             if state.is_world_process_zero:
                 print(
                     "Applied WinQ startup interpolation to "
                     f"{int(self.latest_stats['winq/reinitialized_linears'])} linears "
                     f"at global step {state.global_step}."
                 )
+                if checkpoint_count:
+                    print(
+                        "WinQ reinitialization checkpoint capture enabled for "
+                        f"steps {self.winq_reinit_start_step + 1} through "
+                        f"{self.winq_reinit_start_step + checkpoint_count}; "
+                        "these checkpoints are exempt from save_total_limit."
+                    )
+        elif self.training_args.qat_baseline == "winq":
+            self._restore_winq_reinit_record()
+            if state.is_world_process_zero and self._winq_reinit_record is not None:
+                remaining = sorted(
+                    step
+                    for step in self.winq_reinit_checkpoint_steps
+                    if step > state.global_step
+                )
+                print(
+                    "Restored WinQ reinitialization checkpoint record from "
+                    f"{self.winq_reinit_record_path}; "
+                    f"remaining consecutive steps: {remaining}."
+                )
 
     def on_step_end(self, args, state, control, **kwargs):
         if self.controller is not None:
             self.latest_stats = self.controller.step()
+        if (
+            args.save_strategy != "no"
+            and state.global_step in self.winq_reinit_checkpoint_steps
+        ):
+            control.should_save = True
+        return control
 
     def before_gradient_clipping(self) -> None:
         if self.controller is not None:

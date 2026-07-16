@@ -69,6 +69,11 @@ from large_qat.data import TextBlockIterableDataset
 from large_qat.models import quantize_lm_projection_linears
 from large_qat.presets import LARGE_MODEL_PRESETS
 from large_qat.train import _configure_winq_config
+from large_qat.quantization_scheme import (
+    STRETCHED_ELASTIC,
+    expected_weight_quantizer,
+    infer_weight_quantizer,
+)
 
 
 # --------------------------------------------------------------------------
@@ -201,6 +206,14 @@ def load_trained_quant_model(
 
     model_args = _Args()
     model_args.w_bits = w_bits
+    run_config_path = Path(checkpoint_dir).parent / "large_run_config.json"
+    if run_config_path.is_file():
+        with run_config_path.open("r", encoding="utf-8") as handle:
+            saved_model_args = json.load(handle).get("model_args", {})
+    else:
+        saved_model_args = {"w_bits": w_bits}
+    saved_model_args["w_bits"] = w_bits
+    model_args.weight_quantizer = infer_weight_quantizer(saved_model_args)
     model_args.share_embedding = _load_share_embedding(checkpoint_dir)
     training_args = _Args()
     training_args.qat_baseline = "ste"
@@ -300,19 +313,25 @@ def row_quantization_geometry(
     """
 
     w_bits = getattr(module, "w_bits", 16)
+    weight_quantizer = getattr(
+        module, "weight_quantizer", expected_weight_quantizer(w_bits)
+    )
     clip_val = getattr(module, "weight_clip_val", None)
     if w_bits >= 16 or clip_val is None:
         raise ValueError("Module has no quantization step size (w_bits >= 16 or missing weight_clip_val)")
     alpha = clip_val.detach().reshape(-1)
-    if w_bits == 0:
+    if w_bits == 0 and weight_quantizer == STRETCHED_ELASTIC:
         step = alpha / 1.5
         return step, -step, step
     if w_bits == 1:
         step = 2.0 * alpha
         return step, -alpha, alpha
-    if w_bits == 2:
+    if w_bits == 2 and weight_quantizer == STRETCHED_ELASTIC:
         step = alpha / 2.0
         return step, -1.5 * step, 1.5 * step
+    if w_bits == 0:
+        step = alpha
+        return step, -alpha, alpha
     if w_bits <= 4:
         step = alpha
         return step, -(2 ** (w_bits - 1)) * alpha, (2 ** (w_bits - 1) - 1) * alpha

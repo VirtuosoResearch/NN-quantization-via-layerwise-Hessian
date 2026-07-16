@@ -9,6 +9,11 @@ import math
 import torch
 import torch.nn as nn
 
+from ..quantization_scheme import (
+    STRETCHED_ELASTIC,
+    infer_weight_quantizer,
+)
+
 
 _OPTIMAL_GAUSSIAN_SCALES = {
     1: 0.7978845587140913,
@@ -20,6 +25,19 @@ _OPTIMAL_GAUSSIAN_SCALES = {
     7: 3.6010497188221655,
     8: 3.884938678807525,
 }
+
+# For a Gaussian row, the MSE-optimal symmetric ternary reconstruction levels
+# are approximately {-1.224 * RMS, 0, +1.224 * RMS}.  W0 in
+# StretchedElasticQuant represents its nonzero levels as +/-2*alpha/3, so its
+# learned alpha must be initialized 3/2 times larger than that output level.
+STRETCHED_TERNARY_OUTPUT_OVER_RMS = 1.2240089519030855
+STRETCHED_TERNARY_ALPHA_OVER_RMS = 1.5 * STRETCHED_TERNARY_OUTPUT_OVER_RMS
+
+
+def stretched_ternary_alpha_from_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Return the rowwise W0 alpha that gives MSE-optimal ternary levels."""
+    row_rms = torch.sqrt(torch.mean(weight.float().square(), dim=-1, keepdim=True))
+    return (STRETCHED_TERNARY_ALPHA_OVER_RMS * row_rms).to(dtype=weight.dtype)
 
 
 class ActivationSTEQuantizer(nn.Module):
@@ -178,12 +196,6 @@ class StretchedElasticQuant(torch.autograd.Function):
         eps = torch.tensor(0.00001, device=alpha.device).float()
         alpha = torch.where(alpha > eps, alpha, eps)
 
-        grad_scale = (
-            1.0 / math.sqrt(input.numel())
-            if not Qp
-            else 1.0 / math.sqrt(input.numel() * Qp)
-        )
-        ctx.save_for_backward(input, alpha)
         clip_val = 1 - 1e-2
         if num_bits == 0:
             n_levels = 1.5
@@ -193,6 +205,17 @@ class StretchedElasticQuant(torch.autograd.Function):
             shift = 0.5
         Qp = (n_levels - shift) / n_levels
         Qn = -Qp
+
+        # alpha is scalar for layerwise quantization and has one value per
+        # output row otherwise.  LSQ scaling must use the number of weights
+        # represented by each alpha, not the size of the entire matrix.
+        elements_per_alpha = input.numel() if layerwise else input.shape[-1]
+        grad_scale = (
+            1.0 / math.sqrt(elements_per_alpha)
+            if not Qp
+            else 1.0 / math.sqrt(elements_per_alpha * Qp)
+        )
+        ctx.save_for_backward(input, alpha)
         ctx.other = grad_scale, Qn, Qp, layerwise
         if num_bits == 1:
             q_w = input.sign()
@@ -299,6 +322,12 @@ class QuantizeLinear(nn.Linear):
     ):
         super(QuantizeLinear, self).__init__(*kargs, bias=bias)
         self.w_bits = w_bits
+        self.weight_quantizer = infer_weight_quantizer(
+            {
+                "w_bits": self.w_bits,
+                "weight_quantizer": getattr(config, "weight_quantizer", None),
+            }
+        )
         self.weight_layerwise = weight_layerwise
         self.a_bits = int(getattr(config, "a_bits", 16))
         self.activation_quantizer = (
@@ -391,14 +420,14 @@ class QuantizeLinear(nn.Linear):
     def _quantize_weight(self, weight, clip_val, dtype):
         if self.w_bits >= 16:
             return weight.to(dtype)
-        if self.w_bits == 2 or self.w_bits == 0:
+        if self.weight_quantizer == STRETCHED_ELASTIC:
             return StretchedElasticQuant.apply(
                 weight,
                 clip_val,
                 self.w_bits,
                 self.weight_layerwise,
             ).to(dtype)
-        if self.w_bits <= 4:
+        if 0 <= self.w_bits <= 4:
             return LsqBinaryTernaryExtension.apply(
                 weight,
                 clip_val,

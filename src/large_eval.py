@@ -13,6 +13,7 @@ from lm_eval.models.huggingface import HFLM
 from large_qat.models import quantize_lm_projection_linears
 from large_qat.presets import DOWNSTREAM_EVAL_TASKS, LARGE_MODEL_PRESETS
 from large_qat.train import _configure_winq_config, _initialize_weight_clip_values
+from large_qat.quantization_scheme import infer_weight_quantizer
 
 
 def _resolve_model_name(model_preset: Optional[str], model_name_or_path: Optional[str]) -> str:
@@ -53,6 +54,9 @@ def _load_quantized_model(
 
     model_args = _Args()
     model_args.w_bits = w_bits
+    quantizer_args = dict(saved_model_args)
+    quantizer_args["w_bits"] = w_bits
+    model_args.weight_quantizer = infer_weight_quantizer(quantizer_args)
     model_args.a_bits = int(
         a_bits if a_bits is not None else saved_model_args.get("a_bits", 4)
     )

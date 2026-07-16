@@ -31,7 +31,8 @@ cd /work/neu/p2026_0084_neu/NN-quantization-via-layerwise-Hessian
 
 CHECKPOINT_ROOT=${CHECKPOINT_ROOT:-/scratch/zhang_zhens_neu/QAT/checkpoint}
 # EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-qwen-3-1.7b-ste-w1a16}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-ste-w2a16}
+# EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-ste-w1.58a16}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-ste-stretched-elastic-v2-w1.58a16}
 EXPERIMENT_DIR=${EXPERIMENT_DIR:-${CHECKPOINT_ROOT%/}/${EXPERIMENT_NAME}}
 EXPERIMENT_LABEL=${EXPERIMENT_DIR%/}
 EXPERIMENT_LABEL=${EXPERIMENT_LABEL##*/}

@@ -10,6 +10,11 @@ from .presets import (
     FINEWEB_EDU_DATASET,
     LARGE_MODEL_PRESETS,
 )
+from .quantization_scheme import (
+    WEIGHT_QUANTIZERS,
+    infer_weight_quantizer,
+    validate_weight_quantizer,
+)
 
 
 @dataclass
@@ -32,6 +37,18 @@ class LargeModelArguments:
         metadata={"help": "Optional final model output directory."},
     )
     w_bits: int = field(default=4)
+    weight_quantizer: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Recorded weight quantizer family. Routing is fixed to "
+                "stretched_elastic for W2/W0 and lsq otherwise; incompatible "
+                "overrides are rejected. W0 is the internal ternary "
+                "specialization corresponding to effective W1.58."
+            ),
+            "choices": WEIGHT_QUANTIZERS,
+        },
+    )
     a_bits: int = field(
         default=16,
         metadata={
@@ -220,6 +237,17 @@ class LargeTrainingArguments(transformers.TrainingArguments):
     )
     winq_reinit_steps: int = field(default=200)
     winq_reinit_alpha: float = field(default=0.2)
+    winq_reinit_checkpoint_count: int = field(
+        default=10,
+        metadata={
+            "help": (
+                "When starting WinQ from winq_ste_checkpoint_path, save and "
+                "permanently retain this many consecutive post-interpolation "
+                "optimizer-step checkpoints before returning to save_steps. "
+                "Set to 0 to disable."
+            )
+        },
+    )
     winq_ste_checkpoint_path: Optional[str] = field(
         default=None,
         metadata={
@@ -246,6 +274,8 @@ def parse_large_args():
     )
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
     _apply_large_model_preset(model_args)
+    if model_args.weight_quantizer is None:
+        model_args.weight_quantizer = infer_weight_quantizer(model_args)
     if model_args.input_model_name_or_path is None:
         raise ValueError("--input_model_name_or_path or --model_preset is required")
     if data_args.train_jsonl is None and data_args.dataset_name is None and training_args.do_train:
@@ -254,6 +284,7 @@ def parse_large_args():
         )
     if training_args.qat_baseline not in {"ste", "quest", "cage", "winq", "cpjs"}:
         raise ValueError(f"Unknown QAT baseline: {training_args.qat_baseline}")
+    validate_weight_quantizer(model_args.weight_quantizer, model_args.w_bits)
     if training_args.qat_baseline == "cpjs":
         if training_args.cpjs_gamma < 0:
             raise ValueError("--cpjs_gamma must be non-negative")
@@ -274,6 +305,8 @@ def parse_large_args():
         raise ValueError(f"Unknown CAGE schedule: {training_args.cage_schedule}")
     if training_args.winq_noise_location not in {"none", "pre", "post", "both"}:
         raise ValueError(f"Unknown WinQ noise location: {training_args.winq_noise_location}")
+    if training_args.winq_reinit_checkpoint_count < 0:
+        raise ValueError("--winq_reinit_checkpoint_count must be non-negative")
     if training_args.winq_ste_checkpoint_path and training_args.qat_baseline != "winq":
         raise ValueError("--winq_ste_checkpoint_path requires --qat_baseline winq")
     if training_args.qat_baseline == "quest":

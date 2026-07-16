@@ -292,6 +292,62 @@ def fixed_batch_loss(
     return sum(losses) / len(losses), losses
 
 
+def fixed_batch_gradient_summary(
+    model: torch.nn.Module,
+    batches: list[tuple[torch.Tensor, torch.Tensor]],
+    parameters: list[torch.nn.Parameter],
+    device: torch.device,
+) -> dict[str, object]:
+    """Measure selected-parameter gradient norms on the fixed calibration data.
+
+    The per-batch values avoid allocating a second full-size parameter vector.
+    This is an optimization-state control: a model with a smaller residual
+    gradient can have a more positive full Hessian even without a quantization-
+    boundary mechanism.
+    """
+    parameter_numel = sum(parameter.numel() for parameter in parameters)
+    batch_l2 = []
+    batch_rms = []
+    batch_max_abs = []
+    for input_ids, labels in batches:
+        model.zero_grad(set_to_none=True)
+        loss = training_loss(
+            model,
+            input_ids.to(device),
+            labels.to(device),
+        )
+        gradients = torch.autograd.grad(loss, parameters, create_graph=False)
+        squared_l2 = sum(
+            float(gradient.detach().float().square().sum().item())
+            for gradient in gradients
+        )
+        maximum = max(
+            float(gradient.detach().float().abs().max().item())
+            for gradient in gradients
+        )
+        l2 = math.sqrt(max(squared_l2, 0.0))
+        batch_l2.append(l2)
+        batch_rms.append(l2 / math.sqrt(parameter_numel))
+        batch_max_abs.append(maximum)
+        del loss, gradients
+        model.zero_grad(set_to_none=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return {
+        "definition": (
+            "gradient of each fixed-calibration batch loss with respect to the "
+            "selected latent quantized weights"
+        ),
+        "selected_parameter_numel": parameter_numel,
+        "batch_gradient_l2": batch_l2,
+        "batch_gradient_rms": batch_rms,
+        "batch_gradient_max_abs": batch_max_abs,
+        "mean_batch_gradient_l2": sum(batch_l2) / len(batch_l2),
+        "mean_batch_gradient_rms": sum(batch_rms) / len(batch_rms),
+        "mean_batch_gradient_max_abs": sum(batch_max_abs) / len(batch_max_abs),
+    }
+
+
 def reset_rng(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -318,6 +374,23 @@ def summarize_spectrum(
     positive = nodes > zero_threshold
     near_zero = ~(negative | positive)
 
+    positive_moment = float(
+        torch.dot(normalized_weights, torch.clamp(nodes, min=0)).item()
+    )
+    negative_moment_abs = float(
+        torch.dot(normalized_weights, torch.clamp(-nodes, min=0)).item()
+    )
+    moment_denominator = positive_moment + negative_moment_abs
+    negative_edge_abs = max(-minimum, 0.0)
+    positive_edge = max(maximum, 0.0)
+    edge_denominator = positive_edge + negative_edge_abs
+    nonzero_mass = float(
+        normalized_weights[negative].sum().item()
+        + normalized_weights[positive].sum().item()
+    )
+    positive_mass = float(normalized_weights[positive].sum().item())
+    negative_mass = float(normalized_weights[negative].sum().item())
+
     return {
         "dimension": dimension,
         "num_quadrature_nodes": nodes.numel(),
@@ -327,15 +400,40 @@ def summarize_spectrum(
         "estimated_spectral_radius": radius,
         "mean_eigenvalue": mean,
         "mean_absolute_eigenvalue": mean_abs,
+        "positive_curvature_moment": positive_moment,
+        "negative_curvature_moment_abs": negative_moment_abs,
+        "positive_to_negative_curvature_moment_ratio": (
+            positive_moment / negative_moment_abs
+            if negative_moment_abs > 0
+            else math.inf
+        ),
+        "curvature_moment_asymmetry": (
+            (positive_moment - negative_moment_abs) / moment_denominator
+            if moment_denominator > 0
+            else 0.0
+        ),
+        "positive_edge_magnitude": positive_edge,
+        "negative_edge_magnitude_abs": negative_edge_abs,
+        "positive_to_negative_edge_ratio": (
+            positive_edge / negative_edge_abs if negative_edge_abs > 0 else math.inf
+        ),
+        "edge_asymmetry": (
+            (positive_edge - negative_edge_abs) / edge_denominator
+            if edge_denominator > 0
+            else 0.0
+        ),
         "second_spectral_moment": second_moment,
         "trace_estimate": dimension * mean,
         "hessian_frobenius_norm_estimate": math.sqrt(
             max(dimension * second_moment, 0.0)
         ),
         "zero_absolute_threshold": zero_threshold,
-        "negative_spectral_mass": float(normalized_weights[negative].sum().item()),
+        "negative_spectral_mass": negative_mass,
         "near_zero_spectral_mass": float(normalized_weights[near_zero].sum().item()),
-        "positive_spectral_mass": float(normalized_weights[positive].sum().item()),
+        "positive_spectral_mass": positive_mass,
+        "positive_fraction_among_nonzero_spectral_mass": (
+            positive_mass / nonzero_mass if nonzero_mass > 0 else 0.0
+        ),
     }
 
 
@@ -555,6 +653,9 @@ def main() -> None:
         parameters=parameters,
     )
     mean_loss, batch_losses = fixed_batch_loss(model, batches, device)
+    gradient_control = fixed_batch_gradient_summary(
+        model, batches, parameters, device
+    )
     reset_rng(args.seed)
     nodes, weights = estimator.spectral_density(
         num_lanczos=args.num_lanczos,
@@ -579,7 +680,7 @@ def main() -> None:
     plot_path = output_dir / "surrogate_hessian_slq.png"
 
     result = {
-        "analysis_version": 2,
+        "analysis_version": 3,
         "checkpoint": str(checkpoint_dir),
         "run_config": str(run_config_path),
         "qat_baseline": qat_baseline,
@@ -608,6 +709,7 @@ def main() -> None:
         "data_cursor": data_cursor,
         "batch_losses": batch_losses,
         "mean_loss": mean_loss,
+        "gradient_control": gradient_control,
         "num_lanczos": args.num_lanczos,
         "num_probes": args.num_probes,
         "probe_seed": args.seed,

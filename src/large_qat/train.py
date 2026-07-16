@@ -3,13 +3,18 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 
 import torch
 import transformers
 from transformers import Trainer, default_data_collator
-from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, get_last_checkpoint
+from transformers.trainer_utils import (
+    PREFIX_CHECKPOINT_DIR,
+    get_last_checkpoint,
+    sort_checkpoints,
+)
 
 from .args import parse_large_args
 from .callbacks import (
@@ -19,6 +24,8 @@ from .callbacks import (
 )
 from .data import close_lm_dataset, load_lm_datasets
 from .models import quantize_lm_projection_linears
+from .models.utils_quant import stretched_ternary_alpha_from_weight
+from .quantization_scheme import infer_weight_quantizer
 
 
 STREAMING_STATE_NAME = "streaming_state_rank{rank}.pt"
@@ -68,7 +75,17 @@ class StreamingCheckpointTrainer(Trainer):
         # TrainerState loaded from an older run can retain a stale batch-size
         # value indefinitely. Refresh it before writing the next checkpoint.
         self.state.train_batch_size = self._train_batch_size
-        super()._save_checkpoint(model, trial)
+        protected_steps = self._winq_reinit_checkpoint_steps()
+        save_total_limit = self.args.save_total_limit
+        if protected_steps:
+            # Upstream rotation cannot express permanently retained checkpoints.
+            # Defer it until the checkpoint and all per-rank streaming state are
+            # complete, then rotate only the ordinary checkpoints below.
+            self.args.save_total_limit = None
+        try:
+            super()._save_checkpoint(model, trial)
+        finally:
+            self.args.save_total_limit = save_total_limit
         run_dir = Path(self._get_output_dir(trial=trial))
         output_dir = run_dir / f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +101,9 @@ class StreamingCheckpointTrainer(Trainer):
 
         state_dict = getattr(self.train_dataset, "streaming_state_dict", None)
         if not callable(state_dict):
+            self._finish_winq_reinit_checkpoint_save(
+                run_dir, protected_steps, save_total_limit
+            )
             return
         rank = self.args.process_index
         state = state_dict()
@@ -119,6 +139,61 @@ class StreamingCheckpointTrainer(Trainer):
             os.replace(marker_temporary, marker)
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.barrier()
+
+        self._finish_winq_reinit_checkpoint_save(
+            run_dir, protected_steps, save_total_limit
+        )
+
+    def _finish_winq_reinit_checkpoint_save(
+        self, run_dir: Path, protected_steps, save_total_limit
+    ) -> None:
+        if not self.args.should_save:
+            return
+        self._rotate_checkpoints_preserving_winq_reinit(
+            run_dir, protected_steps, save_total_limit
+        )
+        if self.qat_algorithm_callback is not None:
+            self.qat_algorithm_callback.record_saved_winq_checkpoint(
+                int(self.state.global_step)
+            )
+
+    def _winq_reinit_checkpoint_steps(self):
+        if self.qat_algorithm_callback is None:
+            return set()
+        return set(self.qat_algorithm_callback.winq_reinit_checkpoint_steps)
+
+    def _rotate_checkpoints_preserving_winq_reinit(
+        self, run_dir: Path, protected_steps, save_total_limit
+    ) -> None:
+        if not protected_steps or save_total_limit is None or save_total_limit <= 0:
+            return
+        checkpoints = sort_checkpoints(
+            output_dir=str(run_dir),
+            use_mtime=True,
+            best_model_checkpoint=self.state.best_model_checkpoint,
+        )
+        permanent = {
+            str(run_dir / f"{PREFIX_CHECKPOINT_DIR}-{step}")
+            for step in protected_steps
+        }.intersection(checkpoints)
+        protected = set(permanent)
+        if checkpoints:
+            protected.add(checkpoints[-1])
+        if self.state.best_model_checkpoint is not None:
+            best_model_checkpoint = str(Path(self.state.best_model_checkpoint))
+            if best_model_checkpoint in checkpoints:
+                protected.add(best_model_checkpoint)
+
+        # The permanent WinQ checkpoints do not consume the user's ordinary
+        # save_total_limit budget.
+        num_to_keep = max(save_total_limit + len(permanent), len(protected))
+        remaining = len(checkpoints)
+        for checkpoint in checkpoints:
+            if remaining <= num_to_keep:
+                break
+            if checkpoint not in protected:
+                shutil.rmtree(checkpoint, ignore_errors=True)
+                remaining -= 1
 
 
 def _load_streaming_checkpoint_state(dataset, checkpoint, training_args) -> bool:
@@ -193,6 +268,7 @@ def _load_streaming_checkpoint_state(dataset, checkpoint, training_args) -> bool
 
 def _configure_winq_config(config, model_args, training_args) -> None:
     config.w_bits = model_args.w_bits
+    config.weight_quantizer = infer_weight_quantizer(model_args)
     config.a_bits = getattr(model_args, "a_bits", 4)
     config.qat_baseline = training_args.qat_baseline
     config.quest_hadamard_block_size = getattr(
@@ -229,7 +305,9 @@ def _initialize_weight_clip_values(model, w_bits: int) -> None:
         weight = params[name.replace("weight_clip_val", "weight")]
         if w_bits == 1:
             scale = torch.mean(weight.abs(), dim=-1, keepdim=True)
-        elif w_bits in {0, 2}:
+        elif w_bits == 0:
+            scale = stretched_ternary_alpha_from_weight(weight)
+        elif w_bits == 2:
             scale, _ = torch.max(torch.abs(weight), dim=-1, keepdim=True)
         elif w_bits in {3, 4}:
             scale, _ = torch.max(torch.abs(weight), dim=-1, keepdim=True)
@@ -256,6 +334,30 @@ def _resolve_resume_checkpoint(training_args):
     ):
         return training_args.winq_ste_checkpoint_path, True
     return None, False
+
+
+def _validate_resume_weight_quantizer(resume_from_checkpoint, model_args) -> None:
+    if resume_from_checkpoint is None:
+        return
+    checkpoint = Path(resume_from_checkpoint).resolve()
+    run_config_path = None
+    for directory in (checkpoint, *checkpoint.parents):
+        candidate = directory / "large_run_config.json"
+        if candidate.is_file():
+            run_config_path = candidate
+            break
+    if run_config_path is None:
+        return
+    with run_config_path.open("r", encoding="utf-8") as handle:
+        saved = json.load(handle).get("model_args", {})
+    requested = infer_weight_quantizer(model_args)
+    previous = infer_weight_quantizer(saved)
+    if requested != previous:
+        raise ValueError(
+            "Refusing to resume with a different weight quantizer: "
+            f"checkpoint={previous}, requested={requested}, config={run_config_path}. "
+            "Use a new output directory and train from scratch."
+        )
 
 
 def _save_run_config(model_args, data_args, training_args) -> None:
@@ -288,6 +390,7 @@ def main():
     resume_from_checkpoint, interpolate_on_train_begin = _resolve_resume_checkpoint(
         training_args
     )
+    _validate_resume_weight_quantizer(resume_from_checkpoint, model_args)
     dtype = torch.bfloat16 if training_args.bf16 else torch.float32
 
     config = transformers.AutoConfig.from_pretrained(model_args.input_model_name_or_path)

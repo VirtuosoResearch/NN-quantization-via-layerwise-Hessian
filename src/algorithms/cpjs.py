@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
+from large_qat.quantization_scheme import STRETCHED_ELASTIC, expected_weight_quantizer
+
 from .adapters import QuantizedWeightHandle, iter_quantized_weight_handles
 
 
@@ -12,13 +14,16 @@ def _row_bin_width(handle: QuantizedWeightHandle) -> torch.Tensor:
     """Per-output-row quantization step size, matching utils_quant.py.
 
     Binary quantization has levels {-alpha, +alpha}, hence width 2*alpha.
-    LsqBinaryTernaryExtension with w_bits in {3, 4} rounds input / alpha to
+    LsqBinaryTernaryExtension with w_bits in {2, 3, 4} rounds input / alpha to
     consecutive integers, so bins are alpha apart. StretchedElasticQuant with
     w_bits in {0, 2} divides by n_levels before rounding, so bins are
     alpha / n_levels apart.
     """
     module = handle.module
     w_bits = getattr(module, "w_bits", 16)
+    weight_quantizer = getattr(
+        module, "weight_quantizer", expected_weight_quantizer(w_bits)
+    )
     clip_val = getattr(module, "weight_clip_val", None)
     if w_bits >= 16 or clip_val is None:
         return handle.weight.new_zeros(())
@@ -38,7 +43,7 @@ def _row_bin_width(handle: QuantizedWeightHandle) -> torch.Tensor:
         )
     if w_bits == 1:
         return 2.0 * alpha
-    if w_bits in (0, 2):
+    if weight_quantizer == STRETCHED_ELASTIC and w_bits in (0, 2):
         n_levels = 1.5 if w_bits == 0 else float(2 ** (w_bits - 1))
         return alpha / n_levels
     return alpha
