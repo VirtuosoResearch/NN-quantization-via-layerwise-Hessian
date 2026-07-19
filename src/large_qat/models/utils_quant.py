@@ -186,13 +186,6 @@ class StretchedElasticQuant(torch.autograd.Function):
         ctx.num_bits = num_bits
         if num_bits >= 16:
             return input
-        if num_bits == 1 or num_bits == 0:
-            Qn = -1
-            Qp = 1
-        else:
-            Qn = -(2 ** (num_bits - 1))
-            Qp = 2 ** (num_bits - 1) - 1
-
         eps = torch.tensor(0.00001, device=alpha.device).float()
         alpha = torch.where(alpha > eps, alpha, eps)
 
@@ -200,10 +193,21 @@ class StretchedElasticQuant(torch.autograd.Function):
         if num_bits == 0:
             n_levels = 1.5
             shift = 0
+            # clamp(input / alpha, +/-0.99) followed by round(1.5*x)
+            # can only produce integer codes {-1, 0, 1}.  Therefore the
+            # actual normalized reconstruction extrema are +/-1/1.5, not
+            # +/-1.  Backward must use the same extrema as forward.
+            Qp = 1.0 / n_levels
+        elif num_bits == 1:
+            # This class is not selected for repository W1 runs, but preserve
+            # the sign quantizer branch's true extrema for direct callers.
+            n_levels = 1.0
+            shift = 0.5
+            Qp = 1.0
         else:
             n_levels = 2 ** (num_bits - 1)
             shift = 0.5
-        Qp = (n_levels - shift) / n_levels
+            Qp = (n_levels - shift) / n_levels
         Qn = -Qp
 
         # alpha is scalar for layerwise quantization and has one value per
@@ -310,6 +314,192 @@ class StretchedElasticQuant(torch.autograd.Function):
         return grad_input, grad_alpha, None, None
 
 
+class AnalyticGaussianUniformQuant(torch.autograd.Function):
+    """Hard uniform quantization with a Gaussian-smoothed analytic backward.
+
+    The forward pass is identical to the repository's LSQ or stretched-elastic
+    quantizer.  The backward pass differentiates the Gaussian convolution of
+    that hard quantizer instead of using the STE identity response.
+
+    ``sigma_step_ratio`` expresses the Gaussian standard deviation in units of
+    one reconstruction-level spacing.  Boundary contributions farther than
+    ``gaussian_truncation`` standard deviations are omitted.  This is important
+    for W3/W4: the cost then depends on the local smoothing width rather than on
+    every decision boundary in the quantizer.
+    """
+
+    @staticmethod
+    def _uniform_spec(num_bits, quantizer_family):
+        if quantizer_family == STRETCHED_ELASTIC:
+            if num_bits == 0:
+                return -2.0 / 3.0, 2.0 / 3.0, 3
+            if num_bits == 1:
+                return -1.0, 2.0, 2
+            n_levels = 2 ** (num_bits - 1)
+            return -1.0 + 0.5 / n_levels, 1.0 / n_levels, 2 * n_levels
+
+        if num_bits == 1:
+            return -1.0, 2.0, 2
+        qn = -(2 ** (num_bits - 1))
+        qp = 2 ** (num_bits - 1) - 1
+        return float(qn), 1.0, qp - qn + 1
+
+    @staticmethod
+    def _hard_normalized(input_, alpha, num_bits, quantizer_family):
+        normalized = input_ / alpha
+        if quantizer_family == STRETCHED_ELASTIC:
+            if num_bits == 0:
+                n_levels = 1.5
+                shift = 0.0
+            elif num_bits == 1:
+                return normalized.sign()
+            else:
+                n_levels = 2 ** (num_bits - 1)
+                shift = 0.5
+            return (
+                torch.round(
+                    torch.clamp(normalized, -(1 - 1e-2), 1 - 1e-2)
+                    * n_levels
+                    - shift
+                )
+                + shift
+            ) / n_levels
+
+        if num_bits == 1:
+            return normalized.sign()
+        qn = -(2 ** (num_bits - 1))
+        qp = 2 ** (num_bits - 1) - 1
+        return normalized.round().clamp(qn, qp)
+
+    @staticmethod
+    def forward(
+        ctx,
+        input_,
+        alpha,
+        num_bits,
+        layerwise,
+        quantizer_family,
+        sigma_step_ratio,
+        gaussian_truncation,
+        analytic_scale_response,
+    ):
+        ctx.num_bits = int(num_bits)
+        if ctx.num_bits >= 16:
+            return input_
+
+        eps = torch.tensor(0.00001, device=alpha.device).float()
+        alpha_safe = torch.where(alpha > eps, alpha, eps)
+        normalized_hard = AnalyticGaussianUniformQuant._hard_normalized(
+            input_, alpha_safe, ctx.num_bits, quantizer_family
+        )
+        ctx.save_for_backward(input_, alpha_safe)
+        ctx.other = (
+            bool(layerwise),
+            quantizer_family,
+            float(sigma_step_ratio),
+            float(gaussian_truncation),
+            bool(analytic_scale_response),
+        )
+        return normalized_hard * alpha_safe
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if ctx.num_bits >= 16:
+            return grad_output, None, None, None, None, None, None, None
+
+        input_, alpha = ctx.saved_tensors
+        (
+            layerwise,
+            quantizer_family,
+            sigma_step_ratio,
+            gaussian_truncation,
+            analytic_scale_response,
+        ) = ctx.other
+        c_min, level_step, level_count = AnalyticGaussianUniformQuant._uniform_spec(
+            ctx.num_bits, quantizer_family
+        )
+        boundary_count = level_count - 1
+        boundary_min = c_min + 0.5 * level_step
+
+        # The response is dimensionless after sigma is expressed relative to
+        # the quantization step.  Keep the calculation in the learned scale's
+        # FP32 dtype: casting the scale to BF16 can move weights across a narrow
+        # Gaussian boundary neighborhood and would also change the hard forward.
+        normalized = input_ / alpha
+        hard_normalized = AnalyticGaussianUniformQuant._hard_normalized(
+            input_, alpha, ctx.num_bits, quantizer_family
+        )
+        weight_response = torch.zeros_like(normalized)
+        if analytic_scale_response:
+            smoothed_normalized = hard_normalized.clone()
+            scale_boundary_term = torch.zeros_like(normalized)
+        else:
+            smoothed_normalized = None
+            scale_boundary_term = None
+
+        local_radius = max(
+            1, int(math.ceil(gaussian_truncation * sigma_step_ratio))
+        )
+        evaluate_all = boundary_count <= 2 * local_radius + 1
+        if evaluate_all:
+            boundary_candidates = [
+                (float(index), True) for index in range(boundary_count)
+            ]
+        else:
+            nearest_lower = torch.floor(
+                (normalized - boundary_min) / level_step
+            )
+            boundary_candidates = [
+                (nearest_lower + offset, False)
+                for offset in range(-local_radius, local_radius + 1)
+            ]
+
+        inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+        inv_sqrt_2 = 1.0 / math.sqrt(2.0)
+        for boundary_index, always_valid in boundary_candidates:
+            if always_valid:
+                boundary = boundary_min + boundary_index * level_step
+                valid = None
+            else:
+                valid = (boundary_index >= 0) & (boundary_index < boundary_count)
+                boundary = boundary_min + boundary_index * level_step
+            z = (normalized - boundary) / (level_step * sigma_step_ratio)
+            active = z.abs() <= gaussian_truncation
+            if valid is not None:
+                active = active & valid
+            phi = torch.exp(-0.5 * z.square()) * inv_sqrt_2pi
+            phi = torch.where(active, phi, torch.zeros_like(phi))
+            weight_response.add_(phi, alpha=1.0 / sigma_step_ratio)
+
+            if analytic_scale_response:
+                cdf = 0.5 * (1.0 + torch.erf(z * inv_sqrt_2))
+                hard_side = (z >= 0).to(dtype=cdf.dtype)
+                cdf_correction = torch.where(
+                    active, cdf - hard_side, torch.zeros_like(cdf)
+                )
+                smoothed_normalized.add_(cdf_correction, alpha=level_step)
+                scale_boundary_term.add_(phi * boundary)
+
+        grad_input = grad_output * weight_response
+        if analytic_scale_response:
+            scale_response = smoothed_normalized - (
+                scale_boundary_term / sigma_step_ratio
+            )
+            scale_contribution = grad_output * scale_response
+            if layerwise:
+                grad_alpha = scale_contribution.sum(
+                    dtype=alpha.dtype
+                ).reshape_as(alpha)
+            else:
+                grad_alpha = scale_contribution.sum(
+                    dim=-1, keepdim=True, dtype=alpha.dtype
+                )
+        else:
+            grad_alpha = None
+
+        return grad_input, grad_alpha, None, None, None, None, None, None
+
+
 class QuantizeLinear(nn.Linear):
     def __init__(
         self,
@@ -330,9 +520,20 @@ class QuantizeLinear(nn.Linear):
         )
         self.weight_layerwise = weight_layerwise
         self.a_bits = int(getattr(config, "a_bits", 16))
+        self.qat_baseline = getattr(config, "qat_baseline", None)
+        self.aqg_sigma_step_ratio = float(
+            getattr(config, "aqg_sigma_step_ratio", 0.25)
+        )
+        self.aqg_gaussian_truncation = float(
+            getattr(config, "aqg_gaussian_truncation", 6.0)
+        )
+        self.aqg_analytic_scale_response = bool(
+            getattr(config, "aqg_analytic_scale_response", True)
+        )
         self.activation_quantizer = (
             ActivationSTEQuantizer(self.a_bits)
-            if getattr(config, "qat_baseline", None) == "ste" and self.a_bits < 16
+            if self.qat_baseline in {"ste", "aqg", "qtrust"}
+            and self.a_bits < 16
             else None
         )
         # params for weight quant
@@ -420,6 +621,17 @@ class QuantizeLinear(nn.Linear):
     def _quantize_weight(self, weight, clip_val, dtype):
         if self.w_bits >= 16:
             return weight.to(dtype)
+        if self.qat_baseline == "aqg":
+            return AnalyticGaussianUniformQuant.apply(
+                weight,
+                clip_val,
+                self.w_bits,
+                self.weight_layerwise,
+                self.weight_quantizer,
+                self.aqg_sigma_step_ratio,
+                self.aqg_gaussian_truncation,
+                self.aqg_analytic_scale_response,
+            ).to(dtype)
         if self.weight_quantizer == STRETCHED_ELASTIC:
             return StretchedElasticQuant.apply(
                 weight,

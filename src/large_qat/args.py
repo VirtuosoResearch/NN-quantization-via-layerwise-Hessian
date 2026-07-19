@@ -198,11 +198,67 @@ class LargeTrainingArguments(transformers.TrainingArguments):
             "help": "Defaults to OUTPUT_DIR/qweight_jump_metrics.jsonl."
         },
     )
+    qweight_jump_oscillation_ema_decay: float = field(
+        default=0.99,
+        metadata={
+            "help": (
+                "EMA decay for per-weight direction-reversal frequency. "
+                "Use qweight_jump_interval=1 for optimizer-step frequency."
+            )
+        },
+    )
+    qweight_jump_oscillation_threshold: float = field(
+        default=0.005,
+        metadata={
+            "help": (
+                "A sampled weight is EMA-classified as oscillating when its "
+                "direction-reversal frequency exceeds this threshold."
+            )
+        },
+    )
 
     # Large-model QAT baseline and method-specific training parameters.
     qat_baseline: str = field(
         default="winq",
-        metadata={"choices": ["ste", "quest", "cage", "winq", "cpjs"]},
+        metadata={
+            "choices": [
+                "ste",
+                "aqg",
+                "quest",
+                "cage",
+                "winq",
+                "cpjs",
+                "qtrust",
+            ]
+        },
+    )
+    aqg_sigma_step_ratio: float = field(
+        default=0.25,
+        metadata={
+            "help": (
+                "Gaussian smoothing sigma in units of one quantization-level "
+                "spacing for Analytic Quantized Gradient (AQG)."
+            )
+        },
+    )
+    aqg_gaussian_truncation: float = field(
+        default=6.0,
+        metadata={
+            "help": (
+                "Omit AQG decision-boundary terms beyond this many Gaussian "
+                "standard deviations."
+            )
+        },
+    )
+    aqg_analytic_scale_response: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Use the analytic smoothed-quantizer response for learned "
+                "scales. Disabling this freezes the scales and is intended "
+                "only as a response-cost ablation."
+            )
+        },
     )
     cpjs_gamma: float = field(
         default=1.0,
@@ -228,6 +284,61 @@ class LargeTrainingArguments(transformers.TrainingArguments):
     cpjs_beta: float = field(
         default=0.9,
         metadata={"help": "EMA decay for the group-wise CPJS secant states."},
+    )
+    qtrust_samples_per_layer: int = field(
+        default=8192,
+        metadata={
+            "help": (
+                "Fixed sampled coordinates per quantized matrix used to estimate "
+                "actual quantized-weight update energy. Use 0 for every weight."
+            )
+        },
+    )
+    qtrust_calibration_steps: int = field(
+        default=100,
+        metadata={
+            "help": (
+                "Initial unmodified optimizer steps used to estimate each layer's "
+                "reference E_Q/E_W ratio."
+            )
+        },
+    )
+    qtrust_tolerance: float = field(
+        default=2.0,
+        metadata={
+            "help": (
+                "Allowed multiple of the calibrated layerwise E_Q/E_W ratio."
+            )
+        },
+    )
+    qtrust_ema_decay: float = field(
+        default=0.95,
+        metadata={"help": "EMA decay used during qtrust calibration."},
+    )
+    qtrust_backtrack_factor: float = field(
+        default=0.5,
+        metadata={
+            "help": "Multiplicative factor between qtrust backtracking candidates."
+        },
+    )
+    qtrust_max_backtracks: int = field(
+        default=7,
+        metadata={
+            "help": (
+                "Number of positive qtrust candidates, starting at 1; a zero-step "
+                "fallback is always included."
+            )
+        },
+    )
+    qtrust_stop_after_steps: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "Stop training after this many optimizer steps under qtrust. "
+                "This leaves max_steps unchanged, so a resumed cosine scheduler "
+                "keeps the original training horizon. Zero disables early stop."
+            )
+        },
     )
     cage_lambda: float = field(default=0.1)
     cage_silence_ratio: float = field(default=0.9)
@@ -282,9 +393,28 @@ def parse_large_args():
         raise ValueError(
             "--train_jsonl or --dataset_name is required when --do_train is enabled"
         )
-    if training_args.qat_baseline not in {"ste", "quest", "cage", "winq", "cpjs"}:
+    if training_args.qat_baseline not in {
+        "ste",
+        "aqg",
+        "quest",
+        "cage",
+        "winq",
+        "cpjs",
+        "qtrust",
+    }:
         raise ValueError(f"Unknown QAT baseline: {training_args.qat_baseline}")
     validate_weight_quantizer(model_args.weight_quantizer, model_args.w_bits)
+    if training_args.qat_baseline == "aqg":
+        if (
+            not math.isfinite(training_args.aqg_sigma_step_ratio)
+            or training_args.aqg_sigma_step_ratio <= 0
+        ):
+            raise ValueError("--aqg_sigma_step_ratio must be finite and positive")
+        if (
+            not math.isfinite(training_args.aqg_gaussian_truncation)
+            or training_args.aqg_gaussian_truncation <= 0
+        ):
+            raise ValueError("--aqg_gaussian_truncation must be finite and positive")
     if training_args.qat_baseline == "cpjs":
         if training_args.cpjs_gamma < 0:
             raise ValueError("--cpjs_gamma must be non-negative")
@@ -301,6 +431,30 @@ def parse_large_args():
             or not 0 < training_args.cpjs_beta < 1
         ):
             raise ValueError("--cpjs_beta must be finite and in (0, 1)")
+    if training_args.qat_baseline == "qtrust":
+        if training_args.qtrust_samples_per_layer < 0:
+            raise ValueError("--qtrust_samples_per_layer must be non-negative")
+        if training_args.qtrust_calibration_steps <= 0:
+            raise ValueError("--qtrust_calibration_steps must be positive")
+        if (
+            not math.isfinite(training_args.qtrust_tolerance)
+            or training_args.qtrust_tolerance <= 0
+        ):
+            raise ValueError("--qtrust_tolerance must be finite and positive")
+        if (
+            not math.isfinite(training_args.qtrust_ema_decay)
+            or not 0 <= training_args.qtrust_ema_decay < 1
+        ):
+            raise ValueError("--qtrust_ema_decay must be in [0, 1)")
+        if (
+            not math.isfinite(training_args.qtrust_backtrack_factor)
+            or not 0 < training_args.qtrust_backtrack_factor < 1
+        ):
+            raise ValueError("--qtrust_backtrack_factor must be in (0, 1)")
+        if training_args.qtrust_max_backtracks <= 0:
+            raise ValueError("--qtrust_max_backtracks must be positive")
+        if training_args.qtrust_stop_after_steps < 0:
+            raise ValueError("--qtrust_stop_after_steps must be non-negative")
     if training_args.cage_schedule not in {"linear_ramp", "constant"}:
         raise ValueError(f"Unknown CAGE schedule: {training_args.cage_schedule}")
     if training_args.winq_noise_location not in {"none", "pre", "post", "both"}:
@@ -320,11 +474,11 @@ def parse_large_args():
         block_size = model_args.quest_hadamard_block_size
         if block_size <= 0 or block_size & (block_size - 1):
             raise ValueError("--quest_hadamard_block_size must be a power of two")
-    if training_args.qat_baseline == "ste" and not (
+    if training_args.qat_baseline in {"ste", "aqg", "qtrust"} and not (
         model_args.a_bits in range(1, 9) or model_args.a_bits == 16
     ):
         raise ValueError(
-            "STE requires --a_bits between 1 and 8, or 16 to disable "
+            "STE/AQG/qtrust requires --a_bits between 1 and 8, or 16 to disable "
             "activation quantization"
         )
     if training_args.qweight_jump_start_step < 0:
@@ -335,6 +489,14 @@ def parse_large_args():
         raise ValueError("--qweight_jump_stop_after_steps must be non-negative")
     if training_args.qweight_jump_samples_per_layer < 0:
         raise ValueError("--qweight_jump_samples_per_layer must be non-negative")
+    if not 0 <= training_args.qweight_jump_oscillation_ema_decay < 1:
+        raise ValueError(
+            "--qweight_jump_oscillation_ema_decay must be in [0, 1)"
+        )
+    if training_args.qweight_jump_oscillation_threshold < 0:
+        raise ValueError(
+            "--qweight_jump_oscillation_threshold must be non-negative"
+        )
     return model_args, data_args, training_args
 
 

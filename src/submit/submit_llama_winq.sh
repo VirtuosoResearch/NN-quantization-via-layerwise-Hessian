@@ -11,8 +11,9 @@
 set -euo pipefail
 
 # Examples:
-#   W=1.58 STE_CHECKPOINT_STEP=20000 sbatch src/submit/submit_llama_winq.sh
+#   W=1 STE_CHECKPOINT_STEP=20000 sbatch src/submit/submit_llama_winq.sh
 #   W=2 STE_CHECKPOINT_STEP=20000 sbatch src/submit/submit_llama_winq.sh
+#   W=4 STE_CHECKPOINT_STEP=20000 sbatch src/submit/submit_llama_winq.sh
 #   STE_CHECKPOINT_PATH=/path/to/checkpoint-20000 sbatch src/submit/submit_llama_winq.sh
 # Optional positional form:
 #   submit_llama_winq.sh CHECKPOINT_ROOT W STE_CHECKPOINT_STEP
@@ -26,16 +27,15 @@ conda activate qat
 cd /work/neu/p2026_0084_neu/NN-quantization-via-layerwise-Hessian
 
 CHECKPOINT_ROOT=${1:-${CHECKPOINT_ROOT:-/scratch/zhang_zhens_neu/QAT/checkpoint}}
-W=${2:-${W:-${W_BITS:-2}}}
+W=${2:-${W:-${W_BITS:-1}}}
 STE_CHECKPOINT_STEP=${3:-${STE_CHECKPOINT_STEP:-2000}}
 
 case "${W}" in
-  0|1.58|1.585)
-    W=1.58
-    W_BITS=0
-    WEIGHT_QUANTIZER=stretched_elastic
-    STE_RUN_NAME=large-llama-3-1b-ste-stretched-elastic-v2-w1.58a16
-    WINQ_RUN_TAG=stretched-elastic-v2-w1.58a16
+  1)
+    W_BITS=1
+    WEIGHT_QUANTIZER=lsq
+    STE_RUN_NAME=large-llama-3-1b-ste-w1a16
+    WINQ_RUN_TAG=w1a16
     ;;
   2|2.0)
     if [[ "${W}" == 2.0 ]]; then
@@ -46,14 +46,15 @@ case "${W}" in
     STE_RUN_NAME=large-llama-3-1b-ste-w2a16
     WINQ_RUN_TAG=w2a16
     ;;
-  1|3|4|16)
-    W_BITS=${W}
+  4|4.0)
+    W=4
+    W_BITS=4
     WEIGHT_QUANTIZER=lsq
-    STE_RUN_NAME=large-llama-3-1b-ste-w${W}a16
-    WINQ_RUN_TAG=w${W}a16
+    STE_RUN_NAME=large-llama-3-1b-ste-w4a16
+    WINQ_RUN_TAG=w4a16
     ;;
   *)
-    echo "Unsupported W=${W}; expected 1.58, 2, 1, 3, 4, or 16." >&2
+    echo "Unsupported W=${W}; this experiment only supports W1, W2, and W4." >&2
     exit 2
     ;;
 esac

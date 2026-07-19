@@ -14,6 +14,7 @@ from .jump_tracking import QWeightJumpTracker
 
 
 CPJS_STATE_NAME = "cpjs_state.pt"
+QTRUST_STATE_NAME = "qtrust_state.pt"
 WINQ_REINIT_RECORD_NAME = "winq_reinitialization.json"
 
 
@@ -31,6 +32,7 @@ class SharedQATAlgorithmCallback(TrainerCallback):
         self.resume_from_checkpoint = resume_from_checkpoint
         self.controller: Optional[QATAlgorithmController] = None
         self.latest_stats: Dict[str, float] = {}
+        self.qtrust_start_global_step: Optional[int] = None
         self.winq_reinit_start_step: Optional[int] = None
         self.winq_reinit_checkpoint_steps = set()
         self._winq_reinit_record: Optional[Dict[str, object]] = None
@@ -117,6 +119,49 @@ class SharedQATAlgorithmCallback(TrainerCallback):
                     f"CPJS secant state not found in {self.resume_from_checkpoint}; "
                     "the first resumed step will use B=1."
                 )
+        if self.controller.qtrust is not None and self.resume_from_checkpoint is not None:
+            qtrust_state_path = Path(self.resume_from_checkpoint) / QTRUST_STATE_NAME
+            if qtrust_state_path.is_file():
+                self.controller.qtrust.load_state_dict(
+                    torch.load(
+                        qtrust_state_path,
+                        map_location="cpu",
+                        weights_only=False,
+                    )
+                )
+                if state.is_world_process_zero:
+                    print(
+                        "Loaded quantized-weight trust-region state from "
+                        f"{qtrust_state_path}."
+                    )
+            elif state.is_world_process_zero:
+                print(
+                    "Quantized-weight trust-region state not found in "
+                    f"{self.resume_from_checkpoint}; starting an unmodified "
+                    f"{self.training_args.qtrust_calibration_steps}-step "
+                    "calibration window."
+                )
+        if self.controller.qtrust is not None:
+            # For a new STE -> qtrust branch, observed_steps is zero and this is
+            # exactly the source checkpoint step.  When resuming a qtrust
+            # checkpoint, subtracting the restored observed-step count recovers
+            # the original branch point, so the stopping point does not drift
+            # across repeated Slurm submissions.
+            self.qtrust_start_global_step = (
+                int(state.global_step) - self.controller.qtrust.observed_steps
+            )
+            if state.is_world_process_zero:
+                stop_after = int(self.training_args.qtrust_stop_after_steps)
+                stop_at = (
+                    self.qtrust_start_global_step + stop_after
+                    if stop_after > 0
+                    else None
+                )
+                print(
+                    "QTrust branch starts at global step "
+                    f"{self.qtrust_start_global_step}; "
+                    f"configured stop step: {stop_at}."
+                )
         if self.interpolate_on_train_begin:
             if self.controller.winq is None:
                 raise RuntimeError(
@@ -178,6 +223,17 @@ class SharedQATAlgorithmCallback(TrainerCallback):
         if self.controller is not None:
             self.latest_stats = self.controller.step()
         if (
+            self.controller is not None
+            and self.controller.qtrust is not None
+            and self.qtrust_start_global_step is not None
+            and self.training_args.qtrust_stop_after_steps > 0
+            and state.global_step
+            >= self.qtrust_start_global_step
+            + self.training_args.qtrust_stop_after_steps
+        ):
+            control.should_training_stop = True
+            control.should_save = True
+        if (
             args.save_strategy != "no"
             and state.global_step in self.winq_reinit_checkpoint_steps
         ):
@@ -215,6 +271,12 @@ class QWeightJumpCallback(TrainerCallback):
             include_regex=self.training_args.qweight_jump_include_regex,
             log_by_layer=bool(self.training_args.qweight_jump_log_by_layer),
             output_file=output_file,
+            oscillation_ema_decay=float(
+                self.training_args.qweight_jump_oscillation_ema_decay
+            ),
+            oscillation_threshold=float(
+                self.training_args.qweight_jump_oscillation_threshold
+            ),
         )
         if state.global_step >= self.training_args.qweight_jump_start_step:
             self.tracker.capture(state.global_step)
@@ -223,8 +285,17 @@ class QWeightJumpCallback(TrainerCallback):
             f"start={self.training_args.qweight_jump_start_step}, "
             f"interval={self.training_args.qweight_jump_interval}, "
             f"samples_per_layer={self.training_args.qweight_jump_samples_per_layer}, "
+            f"oscillation_ema_decay="
+            f"{self.training_args.qweight_jump_oscillation_ema_decay}, "
+            f"oscillation_threshold="
+            f"{self.training_args.qweight_jump_oscillation_threshold}, "
             f"output={output_file}"
         )
+        if int(self.training_args.qweight_jump_interval) != 1:
+            print(
+                "WARNING: qweight_jump_interval != 1; reversal metrics describe "
+                "retained snapshots, not every optimizer step."
+            )
 
     def on_step_end(self, args, state, control, **kwargs):
         start = int(self.training_args.qweight_jump_start_step)

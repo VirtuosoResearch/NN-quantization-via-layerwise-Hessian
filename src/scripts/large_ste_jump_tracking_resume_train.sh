@@ -6,6 +6,7 @@ set -euo pipefail
 MODEL_PRESET=${MODEL_PRESET:-llama-3-1b}
 W_BITS=${W_BITS:-2}
 A_BITS=${A_BITS:-2}
+WEIGHT_QUANTIZER=${WEIGHT_QUANTIZER:-}
 BASE_STEP=${BASE_STEP:-20000}
 EXTRA_STEPS=${EXTRA_STEPS:-20}
 TRAINING_MAX_STEPS=${TRAINING_MAX_STEPS:-240000}
@@ -16,6 +17,8 @@ MODEL_MAX_LENGTH=${MODEL_MAX_LENGTH:-2048}
 SAMPLES_PER_LAYER=${SAMPLES_PER_LAYER:-65536}
 INCLUDE_REGEX=${INCLUDE_REGEX:-}
 LOG_BY_LAYER=${LOG_BY_LAYER:-True}
+OSCILLATION_EMA_DECAY=${OSCILLATION_EMA_DECAY:-0.99}
+OSCILLATION_THRESHOLD=${OSCILLATION_THRESHOLD:-0.005}
 OUTPUT_ROOT=${OUTPUT_ROOT:-./exps}
 CACHE_DIR=${CACHE_DIR:-${HF_HOME:-./dataset/.hf_cache}}
 REPORT_TO=${REPORT_TO:-none}
@@ -110,6 +113,9 @@ EXTRA_ARGS=()
 if [[ -n "${INCLUDE_REGEX}" ]]; then
   EXTRA_ARGS+=(--qweight_jump_include_regex "${INCLUDE_REGEX}")
 fi
+if [[ -n "${WEIGHT_QUANTIZER}" ]]; then
+  EXTRA_ARGS+=(--weight_quantizer "${WEIGHT_QUANTIZER}")
+fi
 
 set +e
 torchrun --nnodes=1 --nproc_per_node="${NUM_GPUS}" src/large_main.py \
@@ -155,6 +161,8 @@ torchrun --nnodes=1 --nproc_per_node="${NUM_GPUS}" src/large_main.py \
   --qweight_jump_interval 1 \
   --qweight_jump_samples_per_layer "${SAMPLES_PER_LAYER}" \
   --qweight_jump_log_by_layer "${LOG_BY_LAYER}" \
+  --qweight_jump_oscillation_ema_decay "${OSCILLATION_EMA_DECAY}" \
+  --qweight_jump_oscillation_threshold "${OSCILLATION_THRESHOLD}" \
   "${EXTRA_ARGS[@]}"
 TRAIN_STATUS=$?
 set -e

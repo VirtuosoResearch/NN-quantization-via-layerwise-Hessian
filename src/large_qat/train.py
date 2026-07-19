@@ -19,6 +19,7 @@ from transformers.trainer_utils import (
 from .args import parse_large_args
 from .callbacks import (
     CPJS_STATE_NAME,
+    QTRUST_STATE_NAME,
     QWeightJumpCallback,
     SharedQATAlgorithmCallback,
 )
@@ -97,6 +98,13 @@ class StreamingCheckpointTrainer(Trainer):
                     f".{destination.name}.tmp-{os.getpid()}"
                 )
                 torch.save(controller.cpjs.state_dict(), temporary)
+                os.replace(temporary, destination)
+            if controller is not None and controller.qtrust is not None:
+                destination = output_dir / QTRUST_STATE_NAME
+                temporary = destination.with_name(
+                    f".{destination.name}.tmp-{os.getpid()}"
+                )
+                torch.save(controller.qtrust.state_dict(), temporary)
                 os.replace(temporary, destination)
 
         state_dict = getattr(self.train_dataset, "streaming_state_dict", None)
@@ -271,6 +279,9 @@ def _configure_winq_config(config, model_args, training_args) -> None:
     config.weight_quantizer = infer_weight_quantizer(model_args)
     config.a_bits = getattr(model_args, "a_bits", 4)
     config.qat_baseline = training_args.qat_baseline
+    config.aqg_sigma_step_ratio = training_args.aqg_sigma_step_ratio
+    config.aqg_gaussian_truncation = training_args.aqg_gaussian_truncation
+    config.aqg_analytic_scale_response = training_args.aqg_analytic_scale_response
     config.quest_hadamard_block_size = getattr(
         model_args, "quest_hadamard_block_size", 128
     )
@@ -446,7 +457,7 @@ def main():
 
     callbacks = []
     qat_algorithm_callback = None
-    if training_args.qat_baseline in {"winq", "cage", "cpjs"}:
+    if training_args.qat_baseline in {"winq", "cage", "cpjs", "qtrust"}:
         qat_algorithm_callback = SharedQATAlgorithmCallback(
             training_args,
             interpolate_on_train_begin=interpolate_on_train_begin,

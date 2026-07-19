@@ -73,6 +73,14 @@ def _clone_quantized_linear(
             config=quant_config,
         )
     quantized.to(device=dense.weight.device, dtype=dense.weight.dtype)
+    # Learned quantization scales need FP32 update resolution.  Casting them
+    # to BF16 makes an AdamW step at the 2e-5 training LR smaller than one ULP
+    # for many rows, so the scale remains unchanged for long intervals.  The
+    # large latent matrices stay in the model dtype; only the small row-wise
+    # scale parameters are promoted.
+    weight_clip_val = getattr(quantized, "weight_clip_val", None)
+    if isinstance(weight_clip_val, nn.Parameter):
+        weight_clip_val.data = weight_clip_val.data.float()
     quantized.weight.copy_(dense.weight)
     if dense.bias is not None:
         quantized.bias.copy_(dense.bias)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -14,6 +15,7 @@ from large_qat.models.utils_quant import (  # noqa: E402
     StretchedElasticQuant,
     stretched_ternary_alpha_from_weight,
 )
+from large_qat.models.quantize_hf import _clone_quantized_linear  # noqa: E402
 from large_qat.quantization_scheme import (  # noqa: E402
     LSQ,
     STRETCHED_ELASTIC,
@@ -53,6 +55,47 @@ class StretchedElasticQuantTests(unittest.TestCase):
                 dim=1,
             ),
         )
+
+    def test_w0_saturated_alpha_gradient_uses_forward_level(self):
+        weight = torch.tensor([[2.0]], requires_grad=True)
+        alpha = torch.ones(1, 1, requires_grad=True)
+        StretchedElasticQuant.apply(weight, alpha, 0, False).sum().backward()
+
+        # The saturated forward level is 2/3. LSQ additionally scales the
+        # alpha gradient by 1/sqrt(elements_per_alpha * Qp).
+        qmax = torch.tensor(2.0 / 3.0)
+        expected = qmax / torch.sqrt(qmax)
+        torch.testing.assert_close(alpha.grad.squeeze(), expected)
+
+    def test_bf16_quantized_linear_keeps_scale_in_fp32(self):
+        dense = torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+        config = SimpleNamespace(
+            qat_baseline="ste",
+            weight_quantizer=STRETCHED_ELASTIC,
+            a_bits=16,
+        )
+        quantized = _clone_quantized_linear(dense, w_bits=0, quant_config=config)
+
+        self.assertEqual(quantized.weight.dtype, torch.bfloat16)
+        self.assertEqual(quantized.weight_clip_val.dtype, torch.float32)
+
+    def test_fp32_scale_changes_at_training_learning_rate(self):
+        dense = torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+        config = SimpleNamespace(
+            qat_baseline="ste",
+            weight_quantizer=STRETCHED_ELASTIC,
+            a_bits=16,
+        )
+        quantized = _clone_quantized_linear(dense, w_bits=0, quant_config=config)
+        alpha = quantized.weight_clip_val
+        with torch.no_grad():
+            alpha.fill_(0.03)
+        before = alpha.detach().clone()
+        alpha.grad = torch.ones_like(alpha)
+        optimizer = torch.optim.AdamW([alpha], lr=2e-5, weight_decay=0.0)
+        optimizer.step()
+
+        self.assertFalse(torch.equal(alpha, before))
 
     def test_rowwise_alpha_gradient_does_not_depend_on_output_row_count(self):
         one_row_weight = torch.tensor([[0.2, 0.4]], requires_grad=True)

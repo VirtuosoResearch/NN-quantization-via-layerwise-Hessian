@@ -35,7 +35,9 @@ case "${W}" in
     W=1.58
     W_BITS=0
     WEIGHT_QUANTIZER=stretched_elastic
-    RUN_TAG=stretched-elastic-v2-w1.58a16
+    # v3 fixes the W1.58 saturated scale gradient and keeps learned scales in
+    # FP32.  Use a new directory so auto-resume cannot load a v2 optimizer.
+    RUN_TAG=stretched-elastic-v3-w1.58a16
     ;;
   2|2.0)
     W=2

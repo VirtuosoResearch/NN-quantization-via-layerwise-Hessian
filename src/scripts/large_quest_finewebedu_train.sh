@@ -34,9 +34,9 @@ fi
 
 EFFECTIVE_BATCH_SIZE=$((PER_DEVICE_BATCH_SIZE * NUM_GPUS * GRADIENT_ACCUMULATION_STEPS))
 
-OUT_DIR="${OUTPUT_ROOT%/}/large-${MODEL_PRESET}-quest-w${W_BITS}a${A_BITS}"
+OUT_DIR=${OUT_DIR:-"${OUTPUT_ROOT%/}/large-${MODEL_PRESET}-quest-w${W_BITS}a${A_BITS}"}
 FINAL_DIR="${OUT_DIR}/final"
-RUN_NAME="large-${MODEL_PRESET}-finewebedu-quest-w${W_BITS}a${A_BITS}-bs${EFFECTIVE_BATCH_SIZE}"
+RUN_NAME=${RUN_NAME:-"large-${MODEL_PRESET}-finewebedu-quest-w${W_BITS}a${A_BITS}-bs${EFFECTIVE_BATCH_SIZE}"}
 
 echo "Training QuEST ${MODEL_PRESET} W${W_BITS}A${A_BITS}: per_device_batch=${PER_DEVICE_BATCH_SIZE}, num_gpus=${NUM_GPUS}, gradient_accumulation=${GRADIENT_ACCUMULATION_STEPS}, effective_batch=${EFFECTIVE_BATCH_SIZE}"
 echo "Output directory: ${OUT_DIR}"

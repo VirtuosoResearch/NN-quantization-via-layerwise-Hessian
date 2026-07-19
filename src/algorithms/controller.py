@@ -9,6 +9,7 @@ from torch.optim import Optimizer
 from .adapters import configure_small_model_winq_noise
 from .cage import CAGECorrection
 from .cpjs import CPJSGradientScaler
+from .qtrust import QuantizedWeightTrustRegion
 from .winq import WinQReinitializer
 
 
@@ -17,12 +18,14 @@ class QATAlgorithmController:
     cage: Optional[CAGECorrection] = None
     winq: Optional[WinQReinitializer] = None
     cpjs: Optional[CPJSGradientScaler] = None
+    qtrust: Optional[QuantizedWeightTrustRegion] = None
 
     def state_dict(self) -> Dict[str, Any]:
         return {
             "cage": None if self.cage is None else self.cage.state_dict(),
             "winq": None if self.winq is None else self.winq.state_dict(),
             "cpjs": None if self.cpjs is None else self.cpjs.state_dict(),
+            "qtrust": None if self.qtrust is None else self.qtrust.state_dict(),
         }
 
     def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
@@ -34,6 +37,8 @@ class QATAlgorithmController:
             self.winq.load_state_dict(state["winq"])
         if self.cpjs is not None and state.get("cpjs") is not None:
             self.cpjs.load_state_dict(state["cpjs"])
+        if self.qtrust is not None and state.get("qtrust") is not None:
+            self.qtrust.load_state_dict(state["qtrust"])
 
     def before_gradient_clipping(self) -> None:
         if self.cpjs is not None:
@@ -49,6 +54,8 @@ class QATAlgorithmController:
             # CPJS already scaled this step's gradients before global clipping,
             # or through its optimizer pre-hook fallback when clipping is off.
             stats.update(self.cpjs.stats)
+        if self.qtrust is not None:
+            stats.update(self.qtrust.step())
         return stats
 
 
@@ -108,6 +115,20 @@ def make_qat_algorithm_controller(
         inner_optimizer = getattr(optimizer, "optimizer", optimizer)
         inner_optimizer.register_step_pre_hook(cpjs.optimizer_step_pre_hook)
         return QATAlgorithmController(cpjs=cpjs)
+
+    if baseline == "qtrust":
+        return QATAlgorithmController(
+            qtrust=QuantizedWeightTrustRegion(
+                model=model,
+                optimizer=optimizer,
+                samples_per_layer=cfg.qtrust_samples_per_layer,
+                calibration_steps=cfg.qtrust_calibration_steps,
+                tolerance=cfg.qtrust_tolerance,
+                ema_decay=cfg.qtrust_ema_decay,
+                backtrack_factor=cfg.qtrust_backtrack_factor,
+                max_backtracks=cfg.qtrust_max_backtracks,
+            )
+        )
 
     if baseline not in {"ste", "quest"}:
         raise ValueError(f"Unknown QAT baseline: {baseline}")
