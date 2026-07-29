@@ -314,7 +314,7 @@ class StretchedElasticQuant(torch.autograd.Function):
         return grad_input, grad_alpha, None, None
 
 
-class AnalyticGaussianUniformQuant(torch.autograd.Function):
+class BAGradUniformQuant(torch.autograd.Function):
     """Hard uniform quantization with a Gaussian-smoothed analytic backward.
 
     The forward pass is identical to the repository's LSQ or stretched-elastic
@@ -390,7 +390,7 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
 
         eps = torch.tensor(0.00001, device=alpha.device).float()
         alpha_safe = torch.where(alpha > eps, alpha, eps)
-        normalized_hard = AnalyticGaussianUniformQuant._hard_normalized(
+        normalized_hard = BAGradUniformQuant._hard_normalized(
             input_, alpha_safe, ctx.num_bits, quantizer_family
         )
         ctx.save_for_backward(input_, alpha_safe)
@@ -487,11 +487,11 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
             weight_backward,
             scale_backward,
         ) = ctx.other
-        if weight_backward not in {"ste", "aqg"}:
-            raise ValueError(f"Unknown AQG weight backward: {weight_backward}")
-        if scale_backward not in {"ste", "aqg", "frozen"}:
-            raise ValueError(f"Unknown AQG scale backward: {scale_backward}")
-        c_min, level_step, level_count = AnalyticGaussianUniformQuant._uniform_spec(
+        if weight_backward not in {"ste", "bagrad"}:
+            raise ValueError(f"Unknown BAGrad weight backward: {weight_backward}")
+        if scale_backward not in {"ste", "bagrad", "frozen"}:
+            raise ValueError(f"Unknown BAGrad scale backward: {scale_backward}")
+        c_min, level_step, level_count = BAGradUniformQuant._uniform_spec(
             ctx.num_bits, quantizer_family
         )
         boundary_count = level_count - 1
@@ -502,11 +502,11 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
         # FP32 dtype: casting the scale to BF16 can move weights across a narrow
         # Gaussian boundary neighborhood and would also change the hard forward.
         normalized = input_ / alpha
-        use_aqg_weight = weight_backward == "aqg"
-        use_aqg_scale = scale_backward == "aqg"
-        if not use_aqg_weight or scale_backward == "ste":
+        use_bagrad_weight = weight_backward == "bagrad"
+        use_bagrad_scale = scale_backward == "bagrad"
+        if not use_bagrad_weight or scale_backward == "ste":
             ste_weight_response, ste_scale_response = (
-                AnalyticGaussianUniformQuant._ste_responses(
+                BAGradUniformQuant._ste_responses(
                     input_, alpha, ctx.num_bits, layerwise, quantizer_family
                 )
             )
@@ -516,11 +516,11 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
 
         weight_response = (
             torch.zeros_like(normalized)
-            if use_aqg_weight
+            if use_bagrad_weight
             else ste_weight_response
         )
-        if use_aqg_scale:
-            hard_normalized = AnalyticGaussianUniformQuant._hard_normalized(
+        if use_bagrad_scale:
+            hard_normalized = BAGradUniformQuant._hard_normalized(
                 input_, alpha, ctx.num_bits, quantizer_family
             )
             smoothed_normalized = hard_normalized.clone()
@@ -529,7 +529,7 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
             smoothed_normalized = None
             scale_boundary_term = None
 
-        if use_aqg_weight or use_aqg_scale:
+        if use_bagrad_weight or use_bagrad_scale:
             local_radius = max(
                 1, int(math.ceil(gaussian_truncation * sigma_step_ratio))
             )
@@ -564,10 +564,10 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
                 active = active & valid
             phi = torch.exp(-0.5 * z.square()) * inv_sqrt_2pi
             phi = torch.where(active, phi, torch.zeros_like(phi))
-            if use_aqg_weight:
+            if use_bagrad_weight:
                 weight_response.add_(phi, alpha=1.0 / sigma_step_ratio)
 
-            if use_aqg_scale:
+            if use_bagrad_scale:
                 cdf = 0.5 * (1.0 + torch.erf(z * inv_sqrt_2))
                 hard_side = (z >= 0).to(dtype=cdf.dtype)
                 cdf_correction = torch.where(
@@ -577,7 +577,7 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
                 scale_boundary_term.add_(phi * boundary)
 
         grad_input = grad_output * weight_response
-        if use_aqg_scale:
+        if use_bagrad_scale:
             scale_response = smoothed_normalized - (
                 scale_boundary_term / sigma_step_ratio
             )
@@ -602,42 +602,6 @@ class AnalyticGaussianUniformQuant(torch.autograd.Function):
         return grad_input, grad_alpha, None, None, None, None, None, None, None
 
 
-class JacQuantWeightBackward(torch.autograd.Function):
-    """Keep the hard forward value and replace the weight STE with group gains.
-
-    ``hard_weight`` is quantized from a detached latent weight, so its backward
-    path updates the learned scale only. The second input supplies the learned
-    JacQuant surrogate gradient for the latent weight.
-    """
-
-    @staticmethod
-    def forward(ctx, hard_weight, latent_weight, group_gain, group_size):
-        del latent_weight
-        ctx.save_for_backward(group_gain)
-        ctx.group_size = int(group_size)
-        return hard_weight
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (group_gain,) = ctx.saved_tensors
-        rows, columns = grad_output.shape
-        group_count = group_gain.shape[1]
-        if columns % ctx.group_size:
-            padded_columns = group_count * ctx.group_size
-            grouped = torch.nn.functional.pad(
-                grad_output, (0, padded_columns - columns)
-            ).reshape(rows, group_count, ctx.group_size)
-            grad_weight = (
-                grouped * group_gain.to(dtype=grouped.dtype).unsqueeze(-1)
-            ).reshape(rows, padded_columns)[:, :columns]
-        else:
-            grouped = grad_output.reshape(rows, group_count, ctx.group_size)
-            grad_weight = (
-                grouped * group_gain.to(dtype=grouped.dtype).unsqueeze(-1)
-            ).reshape_as(grad_output)
-        return grad_output, grad_weight, None, None
-
-
 class QuantizeLinear(nn.Linear):
     def __init__(
         self,
@@ -658,163 +622,46 @@ class QuantizeLinear(nn.Linear):
         )
         self.weight_layerwise = weight_layerwise
         self.a_bits = int(getattr(config, "a_bits", 16))
-        self.qat_baseline = getattr(config, "qat_baseline", None)
-        self.aqg_sigma_step_ratio = float(
-            getattr(config, "aqg_sigma_step_ratio", 0.25)
+        self.qat_algorithm = getattr(config, "qat_algorithm", "ste")
+        if self.qat_algorithm not in {"ste", "bagrad"}:
+            raise ValueError(f"Unknown QAT algorithm: {self.qat_algorithm}")
+        self.bagrad_sigma_step_ratio = float(
+            getattr(config, "bagrad_sigma_step_ratio", 0.25)
         )
-        self.aqg_gaussian_truncation = float(
-            getattr(config, "aqg_gaussian_truncation", 6.0)
+        self.bagrad_gaussian_truncation = float(
+            getattr(config, "bagrad_gaussian_truncation", 6.0)
         )
-        self.aqg_analytic_scale_response = bool(
-            getattr(config, "aqg_analytic_scale_response", True)
-        )
-        configured_weight_backward = getattr(
-            config, "aqg_weight_backward", None
-        )
-        self.aqg_weight_backward = str(
-            configured_weight_backward or "aqg"
-        )
-        configured_scale_backward = getattr(
-            config, "aqg_scale_backward", None
-        )
-        self.aqg_scale_backward = str(
-            configured_scale_backward
-            if configured_scale_backward is not None
-            else (
-                "aqg" if self.aqg_analytic_scale_response else "frozen"
-            )
-        )
-        if self.aqg_weight_backward not in {"ste", "aqg"}:
-            raise ValueError(
-                f"Unknown aqg_weight_backward: {self.aqg_weight_backward}"
-            )
-        if self.aqg_scale_backward not in {"ste", "aqg", "frozen"}:
-            raise ValueError(
-                f"Unknown aqg_scale_backward: {self.aqg_scale_backward}"
-            )
-        self.jacquant_group_size = int(
-            getattr(config, "jacquant_group_size", 128)
-        )
-        if self.qat_baseline == "jacquant" and self.jacquant_group_size <= 0:
-            raise ValueError("jacquant_group_size must be positive")
         self.activation_quantizer = (
             ActivationSTEQuantizer(self.a_bits)
-            if self.qat_baseline in {"ste", "aqg", "jacquant", "qtrust"}
-            and self.a_bits < 16
+            if self.a_bits < 16
             else None
         )
-        # params for weight quant
         if self.w_bits < 16:
             self.weight_clip_val = nn.Parameter(torch.Tensor(self.weight.shape[0], 1))
-        if self.qat_baseline == "jacquant":
-            group_count = math.ceil(self.weight.shape[1] / self.jacquant_group_size)
-            self.register_buffer(
-                "jacquant_group_gain",
-                torch.ones(self.weight.shape[0], group_count, dtype=torch.float32),
-                persistent=False,
-            )
-
-        self.noise_injection = False
-        self.pre_quantization_noise = False
-        self.post_quantization_noise = False
-        self.initialize_noise = False
-        self.noise_sigma_weights = 0.0
-        self.noise_sigma_clipvals = 0.0
-        self.trainable_noise_scale = False
-        self._frozen_weight_noise = None
-        self._frozen_clip_noise = None
-        self._frozen_post_noise = None
-        self._cached_post_sigma = None
-
-        if config is not None:
-            self._apply_noise_config(config)
-
-    def _apply_noise_config(self, config):
-        self._clear_noise_scale_state()
-        self.noise_injection = getattr(config, "noise_injection", False)
-        self.pre_quantization_noise = getattr(config, "pre_quantization_noise", False)
-        self.post_quantization_noise = getattr(config, "post_quantization_noise", False)
-        self.initialize_noise = getattr(config, "initialize_noise", False)
-        self.noise_sigma_weights = float(getattr(config, "noise_sigma_weights", 0.0))
-        self.noise_sigma_clipvals = float(getattr(config, "noise_sigma_clipvals", 0.0))
-        self.trainable_noise_scale = getattr(config, "trainable_noise_scale", False)
-
-        if not self.noise_injection:
-            return
-
-        weight_sigma_init = torch.tensor(self.noise_sigma_weights, dtype=torch.float32)
-        clip_sigma_init = torch.tensor(self.noise_sigma_clipvals, dtype=torch.float32)
-        if self.trainable_noise_scale:
-            self.weight_noise_scale = nn.Parameter(weight_sigma_init)
-            self.clip_noise_scale = nn.Parameter(clip_sigma_init)
-        else:
-            self.register_buffer("weight_noise_scale", weight_sigma_init, persistent=False)
-            self.register_buffer("clip_noise_scale", clip_sigma_init, persistent=False)
-
-    def _clear_noise_scale_state(self):
-        for name in ("weight_noise_scale", "clip_noise_scale"):
-            if name in self._parameters:
-                del self._parameters[name]
-            if name in self._buffers:
-                del self._buffers[name]
-            if name in self.__dict__:
-                delattr(self, name)
-
-    def reset_noise_buffers(self):
-        self._frozen_weight_noise = None
-        self._frozen_clip_noise = None
-        self._frozen_post_noise = None
-        self._cached_post_sigma = None
-
-    def _get_sigma_tensor(self, attr, default, device, dtype):
-        if attr is None:
-            if default == 0.0:
-                return None
-            return torch.tensor(default, device=device, dtype=dtype)
-        if isinstance(attr, torch.Tensor):
-            return attr.to(device=device, dtype=dtype)
-        return torch.tensor(float(default), device=device, dtype=dtype)
-
-    def _maybe_apply_noise(self, tensor, sigma_tensor, frozen_attr_name):
-        if tensor is None or sigma_tensor is None:
-            return tensor
-        if sigma_tensor.abs().item() == 0.0:
-            return tensor
-
-        if self.initialize_noise:
-            frozen_noise = getattr(self, frozen_attr_name)
-            if frozen_noise is None or frozen_noise.shape != tensor.shape:
-                frozen_noise = torch.randn_like(tensor)
-                setattr(self, frozen_attr_name, frozen_noise)
-            noise = frozen_noise
-        else:
-            noise = torch.randn_like(tensor)
-
-        return tensor + noise * sigma_tensor
 
     def hard_quantized_weight(self, weight, dtype=None):
         """Quantize an explicit latent weight without a surrogate backward."""
 
-        return self._hard_quantize_weight(
+        return self._quantize_weight(
             weight,
             getattr(self, "weight_clip_val", None),
             dtype or weight.dtype,
         )
 
-    def _hard_quantize_weight(self, weight, clip_val, dtype):
+    def _quantize_weight(self, weight, clip_val, dtype):
         if self.w_bits >= 16:
             return weight.to(dtype)
-        if self.qat_baseline == "aqg":
-            return AnalyticGaussianUniformQuant.apply(
+        if self.qat_algorithm == "bagrad":
+            return BAGradUniformQuant.apply(
                 weight,
                 clip_val,
                 self.w_bits,
                 self.weight_layerwise,
                 self.weight_quantizer,
-                self.aqg_sigma_step_ratio,
-                self.aqg_gaussian_truncation,
-                self.aqg_weight_backward,
-                self.aqg_scale_backward,
+                self.bagrad_sigma_step_ratio,
+                self.bagrad_gaussian_truncation,
+                "bagrad",
+                "bagrad",
             ).to(dtype)
         if self.weight_quantizer == STRETCHED_ELASTIC:
             return StretchedElasticQuant.apply(
@@ -832,84 +679,18 @@ class QuantizeLinear(nn.Linear):
             ).to(dtype)
         raise NotImplementedError
 
-    def _quantize_weight(self, weight, clip_val, dtype):
-        if self.qat_baseline != "jacquant" or self.w_bits >= 16:
-            return self._hard_quantize_weight(weight, clip_val, dtype)
-
-        # Detaching only the latent input removes the quantizer's weight STE;
-        # clip_val remains differentiable and keeps the baseline scale update.
-        hard_weight = self._hard_quantize_weight(weight.detach(), clip_val, dtype)
-        return JacQuantWeightBackward.apply(
-            hard_weight,
-            weight,
-            self.jacquant_group_gain,
-            self.jacquant_group_size,
+    def quantized_weight(self, dtype=None):
+        return self._quantize_weight(
+            self.weight,
+            getattr(self, "weight_clip_val", None),
+            dtype or self.weight.dtype,
         )
-
-    def _prepare_quant_inputs(self, apply_noise: bool):
-        weight = self.weight
-        clip_val = getattr(self, "weight_clip_val", None)
-
-        if (
-            self.noise_injection
-            and apply_noise
-            and self.training
-        ):
-            device = weight.device
-            dtype = weight.dtype
-            weight_sigma = self._get_sigma_tensor(
-                getattr(self, "weight_noise_scale", None),
-                self.noise_sigma_weights,
-                device,
-                dtype,
-            )
-            clip_sigma = None
-            if clip_val is not None:
-                clip_sigma = self._get_sigma_tensor(
-                    getattr(self, "clip_noise_scale", None),
-                    self.noise_sigma_clipvals,
-                    device,
-                    clip_val.dtype,
-                )
-
-            if self.pre_quantization_noise:
-                weight = self._maybe_apply_noise(weight, weight_sigma, "_frozen_weight_noise")
-                if clip_val is not None:
-                    clip_val = self._maybe_apply_noise(clip_val, clip_sigma, "_frozen_clip_noise")
-
-            self._cached_post_sigma = weight_sigma
-        else:
-            self._cached_post_sigma = None
-
-        return weight, clip_val
-
-    def quantized_weight(self, dtype=None, apply_noise=False):
-        weight, clip_val = self._prepare_quant_inputs(apply_noise)
-        q_weight = self._quantize_weight(weight, clip_val, dtype or weight.dtype)
-        if (
-            self.noise_injection
-            and apply_noise
-            and self.training
-            and self.post_quantization_noise
-        ):
-            sigma = self._cached_post_sigma
-            if sigma is not None and sigma.abs().item() != 0.0:
-                if self.initialize_noise:
-                    post_noise = self._frozen_post_noise
-                    if post_noise is None or post_noise.shape != q_weight.shape:
-                        post_noise = torch.randn_like(q_weight)
-                        self._frozen_post_noise = post_noise
-                else:
-                    post_noise = torch.randn_like(q_weight)
-                q_weight = q_weight + post_noise * sigma.to(q_weight.dtype)
-        return q_weight
 
     def forward(self, input_):
         if self.activation_quantizer is not None:
             input_ = self.activation_quantizer(input_)
-        # quantize weight
         assert len(self.weight.size()) == 2
-        weight = self.quantized_weight(dtype=input_.dtype, apply_noise=True)
+        weight = self.quantized_weight(dtype=input_.dtype)
 
         out = nn.functional.linear(input_, weight)
         if self.bias is not None:

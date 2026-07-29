@@ -33,7 +33,7 @@ def _read_jsonl(path: str) -> Iterable[Dict]:
 
 
 class JsonBlockDataset(torch.utils.data.Dataset):
-    """WinQ-style JSON text packing for Hugging Face causal-LM training."""
+    """Pack JSON text records for causal language-model training."""
 
     def __init__(
         self,

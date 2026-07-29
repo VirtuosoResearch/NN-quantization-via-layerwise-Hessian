@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict
 
 
 @dataclass(frozen=True)
@@ -24,22 +24,4 @@ LARGE_MODEL_PRESETS: Dict[str, LargeModelPreset] = {
     "qwen-3-0.6b": LargeModelPreset("qwen-3-0.6b", "Qwen/Qwen3-0.6B"),
 }
 
-PAPER_LARGE_MODEL_PRESETS: Tuple[str, ...] = tuple(LARGE_MODEL_PRESETS)
-
 FINEWEB_EDU_DATASET = "HuggingFaceFW/fineweb-edu"
-FINEWEB_EDU_CONFIG = None
-
-PAPER_TRAIN_TOKENS = 20_000_000_000
-PAPER_MAX_STEPS = 240_000
-
-DOWNSTREAM_EVAL_TASKS: Tuple[str, ...] = (
-    "wikitext",
-    "arc_easy",
-    "arc_challenge",
-    "boolq",
-    "piqa",
-    "social_iqa",
-    "hellaswag",
-    "openbookqa",
-    "winogrande",
-)

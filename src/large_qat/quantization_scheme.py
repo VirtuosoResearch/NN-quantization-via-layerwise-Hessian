@@ -7,7 +7,6 @@ from typing import Any
 LSQ = "lsq"
 STRETCHED_ELASTIC = "stretched_elastic"
 WEIGHT_QUANTIZERS = (LSQ, STRETCHED_ELASTIC)
-_STRETCHED_ELASTIC_COMPAT_NAMES = {STRETCHED_ELASTIC, "legacy_stretched_w2"}
 
 
 def expected_weight_quantizer(w_bits: int) -> str:
@@ -16,13 +15,7 @@ def expected_weight_quantizer(w_bits: int) -> str:
 
 
 def infer_weight_quantizer(model_args: Any) -> str:
-    """Resolve a quantizer family while preserving old checkpoint semantics.
-
-    Historical run configs did not record the family: W2 (and the experimental
-    W0 mode) used StretchedElasticQuant, while W1/W3/W4 used the LSQ extension.
-    New runs record ``weight_quantizer`` explicitly, but the routing remains
-    fixed: W0/W2 use StretchedElasticQuant and the other widths use LSQ.
-    """
+    """Resolve the fixed quantizer family for the configured weight bit width."""
     if isinstance(model_args, Mapping):
         value = model_args.get("weight_quantizer")
         w_bits = int(model_args.get("w_bits", 16))
@@ -36,10 +29,8 @@ def infer_weight_quantizer(model_args: Any) -> str:
 
 
 def normalize_weight_quantizer(value: str, w_bits: int) -> str:
-    """Return the canonical quantizer name, accepting old checkpoint metadata."""
+    """Validate and return the canonical weight-quantizer name."""
     value = str(value).lower()
-    if value in _STRETCHED_ELASTIC_COMPAT_NAMES:
-        value = STRETCHED_ELASTIC
     _validate_canonical_weight_quantizer(value, w_bits)
     return value
 
