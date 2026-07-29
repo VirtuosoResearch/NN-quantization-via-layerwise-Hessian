@@ -35,6 +35,11 @@ For the default width, the number of evaluated boundaries is:
 `--aqg_analytic_scale_response False` omits `erf` and freezes learned scales.
 This is a cost ablation, not the complete AQG update.
 
+For backward-variable ablations, use `--aqg_weight_backward ste|aqg` and
+`--aqg_scale_backward ste|aqg`. The legacy
+`--aqg_analytic_scale_response False` behavior remains available and maps to
+`--aqg_scale_backward frozen` when the new scale option is omitted.
+
 The complete FJGR variant is not enabled in the 1B training path yet. An exact
 implementation needs all of the following in addition to AQG:
 

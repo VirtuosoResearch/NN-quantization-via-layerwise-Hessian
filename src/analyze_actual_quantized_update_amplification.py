@@ -28,8 +28,10 @@ Checkpoint parameters and optimizer state are never mutated or written.
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import gc
+import hashlib
 import json
 import math
 from collections import defaultdict
@@ -84,6 +86,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cache_dir", default=None)
     parser.add_argument("--output_dir", default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--qat_baseline_override",
+        choices=("native", "ste", "aqg"),
+        default="native",
+        help=(
+            "Backward rule used for the reconstructed step. 'native' uses the "
+            "checkpoint run configuration. STE/AQG overrides only the backward "
+            "rule while retaining checkpoint weights and AdamW state."
+        ),
+    )
     args = parser.parse_args()
 
     if args.num_minibatches <= 0:
@@ -112,6 +124,23 @@ def parse_args() -> argparse.Namespace:
         parser.error("--step_scales must contain 1")
     args.step_scales = scales
     return args
+
+
+def diagnostic_batches_sha256(diagnostic_batches) -> str:
+    """Fingerprint the exact token tensors used by all diagnostic minibatches."""
+
+    digest = hashlib.sha256()
+    for minibatch_index, micro_batches in enumerate(diagnostic_batches):
+        digest.update(f"minibatch={minibatch_index}\n".encode())
+        for microbatch_index, batch in enumerate(micro_batches):
+            digest.update(f"microbatch={microbatch_index}\n".encode())
+            for key in sorted(batch):
+                tensor = batch[key].detach().cpu().contiguous()
+                digest.update(key.encode())
+                digest.update(str(tuple(tensor.shape)).encode())
+                digest.update(str(tensor.dtype).encode())
+                digest.update(tensor.numpy().tobytes())
+    return digest.hexdigest()
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
@@ -500,11 +529,19 @@ def main() -> None:
     run_config, run_config_path = load_run_config(checkpoint)
     cache_dir = args.cache_dir or run_config["training_args"].get("cache_dir")
     model_args = run_config["model_args"]
+    native_qat_baseline = run_config["training_args"].get("qat_baseline", "ste")
+    effective_qat_baseline = (
+        native_qat_baseline
+        if args.qat_baseline_override == "native"
+        else args.qat_baseline_override
+    )
+    analysis_run_config = copy.deepcopy(run_config)
+    analysis_run_config["training_args"]["qat_baseline"] = effective_qat_baseline
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
-    model = load_model(checkpoint, run_config, args.device, cache_dir)
+    model = load_model(checkpoint, analysis_run_config, args.device, cache_dir)
     model.eval()
     all_handles = selected_handles(model, None)
     checkpoint_alpha_dtypes = restore_checkpoint_alpha_dtypes(
@@ -547,6 +584,7 @@ def main() -> None:
             collate_micro_batches(raw_blocks[begin:end], args.micro_batch_size)
         )
     del raw_blocks
+    data_sha256 = diagnostic_batches_sha256(diagnostic_batches)
 
     max_grad_norm = float(getattr(training_args, "max_grad_norm", 0.0))
     aggregate_raw: dict[float, dict[str, float]] = defaultdict(empty_raw)
@@ -560,7 +598,7 @@ def main() -> None:
     print(
         f"Checkpoint {step}: actual quantized-update amplification; "
         f"minibatches={args.num_minibatches}, layers={len(layers)}, "
-        f"step_scales={args.step_scales}"
+        f"step_scales={args.step_scales}, backward={effective_qat_baseline}"
     )
     for batch_index, cpu_batches in enumerate(diagnostic_batches):
         loss, raw_grad_norm, clip_coefficient = backward_diagnostic_minibatch(
@@ -654,7 +692,13 @@ def main() -> None:
     output_dir = (
         Path(args.output_dir).expanduser().resolve()
         if args.output_dir
-        else checkpoint / "actual_quantized_update_amplification"
+        else checkpoint
+        / (
+            "actual_quantized_update_amplification"
+            if args.qat_baseline_override == "native"
+            else "actual_quantized_update_amplification_"
+            f"backward_{effective_qat_baseline}"
+        )
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts = {
@@ -672,13 +716,39 @@ def main() -> None:
         row for row in aggregate_rows if abs(row["step_scale"] - 1.0) <= 1e-12
     )
     result = {
-        "analysis_version": 1,
+        "analysis_version": 2,
         "checkpoint": str(checkpoint),
         "experiment": checkpoint.parent.name,
         "checkpoint_step": step,
         "run_config": str(run_config_path),
         "w_bits": int(model_args["w_bits"]),
         "weight_quantizer": getattr(handles[0].module, "weight_quantizer", None),
+        "native_qat_baseline": native_qat_baseline,
+        "effective_qat_baseline": effective_qat_baseline,
+        "qat_baseline_override": args.qat_baseline_override,
+        "aqg_configuration": {
+            "sigma_step_ratio": analysis_run_config["training_args"].get(
+                "aqg_sigma_step_ratio", 0.25
+            ),
+            "gaussian_truncation": analysis_run_config["training_args"].get(
+                "aqg_gaussian_truncation", 6.0
+            ),
+            "analytic_scale_response": analysis_run_config["training_args"].get(
+                "aqg_analytic_scale_response", True
+            ),
+            "weight_backward": analysis_run_config["training_args"].get(
+                "aqg_weight_backward"
+            ) or "aqg",
+            "scale_backward": analysis_run_config["training_args"].get(
+                "aqg_scale_backward"
+            ) or (
+                "aqg"
+                if analysis_run_config["training_args"].get(
+                    "aqg_analytic_scale_response", True
+                )
+                else "frozen"
+            ),
+        },
         "primary_definition": (
             "actual/raw quantized update = "
             "Q_alpha_next(W_next)-Q_alpha_old(W_old)"
@@ -734,6 +804,7 @@ def main() -> None:
         "step_scales": args.step_scales,
         "selected_quantized_layers": len(layers),
         "data_cursor": data_cursor,
+        "diagnostic_data_sha256": data_sha256,
         "full_step_metrics": full_step,
         "artifacts": artifacts,
     }

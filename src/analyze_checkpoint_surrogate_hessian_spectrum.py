@@ -71,6 +71,15 @@ def parse_args() -> argparse.Namespace:
         default=1e-3,
         help="Near-zero cutoff as a fraction of the estimated spectral radius.",
     )
+    parser.add_argument(
+        "--eigenvalue_weight_threshold",
+        type=float,
+        default=0.0,
+        help=(
+            "Report additional spectral endpoints using only SLQ quadrature "
+            "nodes whose weight is strictly greater than this threshold."
+        ),
+    )
     parser.add_argument("--no_plot", action="store_true")
     args = parser.parse_args()
 
@@ -81,6 +90,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--block_size must be greater than 1")
     if args.zero_relative_threshold < 0:
         parser.error("--zero_relative_threshold must be non-negative")
+    if args.eigenvalue_weight_threshold < 0:
+        parser.error("--eigenvalue_weight_threshold must be non-negative")
     return args
 
 
@@ -93,6 +104,24 @@ def _checkpoint_step(checkpoint_dir: Path) -> int:
     return int(match.group(1))
 
 
+def _initial_training_world_size(experiment_dir: Path) -> tuple[int, Optional[Path]]:
+    """Infer the original data topology from the earliest saved checkpoint."""
+    candidates = []
+    for path in experiment_dir.glob("checkpoint-*/streaming_state_complete.json"):
+        match = re.fullmatch(r"checkpoint-(\d+)", path.parent.name)
+        if match is not None and int(match.group(1)) > 0:
+            candidates.append((int(match.group(1)), path))
+    for _, marker_path in sorted(candidates):
+        with marker_path.open(encoding="utf-8") as handle:
+            marker = json.load(handle)
+        world_size = int(marker.get("world_size", 0))
+        if marker.get("version") == 1 and world_size > 0:
+            return world_size, marker_path
+    # A single-process stream is the only topology that can be reconstructed
+    # without a saved marker. Multi-GPU runs normally have at least one marker.
+    return 1, None
+
+
 def build_checkpoint_streaming_batches(
     run_config: dict,
     tokenizer,
@@ -101,7 +130,7 @@ def build_checkpoint_streaming_batches(
     num_batches: int,
     cache_dir: Optional[str],
 ) -> tuple[list[dict[str, torch.Tensor]], dict]:
-    """Read blocks beginning at a checkpoint's saved training-data cursor.
+    """Read blocks at the training start or a saved checkpoint data cursor.
 
     The saved run used multiple data ranks. This single-GPU analysis recreates
     the selected rank's original dataset shard before applying its records
@@ -109,37 +138,49 @@ def build_checkpoint_streaming_batches(
     to the shorter analysis length so the first analysis token is still the
     exact next token at the checkpoint.
     """
-    marker_path = checkpoint_dir / "streaming_state_complete.json"
-    if not marker_path.is_file():
-        raise FileNotFoundError(
-            f"Checkpoint has no completed streaming-data state: {marker_path}. "
-            "Use a checkpoint created by the updated training code, not the old run."
-        )
-    with marker_path.open(encoding="utf-8") as handle:
-        marker = json.load(handle)
     checkpoint_step = _checkpoint_step(checkpoint_dir)
-    saved_world_size = int(marker.get("world_size", 0))
-    if marker.get("version") != 1 or marker.get("global_step") != checkpoint_step:
-        raise ValueError(f"Invalid streaming completion marker: {marker_path}")
-    # With the training DataLoaderDispatcher, rank zero owns the underlying
-    # iterable and the other ranks receive dispatched batches. Consequently
-    # rank zero is the only active saved data cursor. This is a data-process
-    # identifier, unrelated to Hessian matrix rank.
     data_process_index = 0
-    state_path = checkpoint_dir / "streaming_state_rank0.pt"
-    if not state_path.is_file():
-        raise FileNotFoundError(state_path)
-    state = torch.load(state_path, map_location="cpu", weights_only=False)
-    if (
-        state.get("version") != 1
-        or state.get("rank") != data_process_index
-        or state.get("world_size") != saved_world_size
-        or state.get("global_step") != checkpoint_step
-    ):
-        raise ValueError(f"Invalid streaming state metadata: {state_path}")
-    if state.get("inactive", False):
-        raise ValueError(f"Saved streaming rank is inactive: {state_path}")
-    saved_block_size = int(state["block_size"])
+    if checkpoint_step == 0:
+        saved_world_size, topology_marker_path = _initial_training_world_size(
+            checkpoint_dir.parent
+        )
+        marker_path = None
+        state_path = None
+        state = None
+        saved_block_size = int(
+            run_config["training_args"].get("model_max_length", block_size)
+        )
+    else:
+        marker_path = checkpoint_dir / "streaming_state_complete.json"
+        if not marker_path.is_file():
+            raise FileNotFoundError(
+                f"Checkpoint has no completed streaming-data state: {marker_path}. "
+                "Use a checkpoint created by the updated training code, not the old run."
+            )
+        with marker_path.open(encoding="utf-8") as handle:
+            marker = json.load(handle)
+        saved_world_size = int(marker.get("world_size", 0))
+        if marker.get("version") != 1 or marker.get("global_step") != checkpoint_step:
+            raise ValueError(f"Invalid streaming completion marker: {marker_path}")
+        topology_marker_path = marker_path
+        # With the training DataLoaderDispatcher, rank zero owns the underlying
+        # iterable and the other ranks receive dispatched batches. Consequently
+        # rank zero is the only active saved data cursor. This is a data-process
+        # identifier, unrelated to Hessian matrix rank.
+        state_path = checkpoint_dir / "streaming_state_rank0.pt"
+        if not state_path.is_file():
+            raise FileNotFoundError(state_path)
+        state = torch.load(state_path, map_location="cpu", weights_only=False)
+        if (
+            state.get("version") != 1
+            or state.get("rank") != data_process_index
+            or state.get("world_size") != saved_world_size
+            or state.get("global_step") != checkpoint_step
+        ):
+            raise ValueError(f"Invalid streaming state metadata: {state_path}")
+        if state.get("inactive", False):
+            raise ValueError(f"Saved streaming rank is inactive: {state_path}")
+        saved_block_size = int(state["block_size"])
 
     data_args = run_config["data_args"]
     if data_args.get("train_jsonl") is not None:
@@ -200,15 +241,17 @@ def build_checkpoint_streaming_batches(
         text_field=data_args.get("dataset_text_field", "text"),
     )
 
-    staged_state = dict(state)
-    staged_state["block_size"] = block_size
+    staged_state = None if state is None else dict(state)
+    if staged_state is not None:
+        staged_state["block_size"] = block_size
     old_rank = os.environ.get("RANK")
     old_world_size = os.environ.get("WORLD_SIZE")
     os.environ["RANK"] = str(data_process_index)
     os.environ["WORLD_SIZE"] = str(saved_world_size)
     batches = []
     try:
-        block_dataset.load_streaming_state_dict(staged_state)
+        if staged_state is not None:
+            block_dataset.load_streaming_state_dict(staged_state)
         for block in block_dataset:
             batches.append(
                 {
@@ -232,8 +275,15 @@ def build_checkpoint_streaming_batches(
         raise RuntimeError(f"Requested {num_batches} batches, produced {len(batches)}")
 
     metadata = {
-        "source": "checkpoint_streaming_state",
-        "state_path": str(state_path),
+        "source": (
+            "training_stream_start"
+            if checkpoint_step == 0
+            else "checkpoint_streaming_state"
+        ),
+        "state_path": None if state_path is None else str(state_path),
+        "topology_marker_path": (
+            None if topology_marker_path is None else str(topology_marker_path)
+        ),
         "saved_data_process_index": data_process_index,
         "saved_data_process_note": (
             "Data cursor owner only; unrelated to Hessian matrix rank"
@@ -241,7 +291,8 @@ def build_checkpoint_streaming_batches(
         "saved_world_size": saved_world_size,
         "saved_training_block_size": saved_block_size,
         "analysis_block_size": block_size,
-        "starts_at_exact_checkpoint_next_token": True,
+        "starts_at_exact_checkpoint_next_token": checkpoint_step > 0,
+        "starts_at_training_stream_beginning": checkpoint_step == 0,
         "dataset": dataset_source,
     }
     return batches, metadata
@@ -266,6 +317,27 @@ def select_latent_weights(
     if not parameters:
         raise ValueError("No quantized latent-weight tensors matched the filters")
     return parameters, names
+
+
+def skip_aqg_scale_gradient_graph(model: torch.nn.Module) -> int:
+    """Disable AQG's scale-gradient branch for a weight-only Hessian.
+
+    This analysis differentiates only with respect to latent weights; learned
+    quantization scales are fixed auxiliary parameters.  AQG's latent-weight
+    response does not depend on ``aqg_scale_backward``, so omitting
+    the separate scale-gradient branch leaves the selected H_WW operator
+    unchanged while avoiding its model-sized ``erf``/CDF double-backward graph.
+    """
+    disabled_modules = 0
+    for module in model.modules():
+        if (
+            getattr(module, "qat_baseline", None) == "aqg"
+            and getattr(module, "aqg_scale_backward", "frozen") != "frozen"
+        ):
+            module.aqg_scale_backward = "frozen"
+            module.aqg_analytic_scale_response = False
+            disabled_modules += 1
+    return disabled_modules
 
 
 def training_loss(
@@ -359,6 +431,7 @@ def summarize_spectrum(
     weights: torch.Tensor,
     dimension: int,
     zero_relative_threshold: float,
+    eigenvalue_weight_threshold: float,
 ) -> dict[str, float | int]:
     normalized_weights = weights / weights.sum()
     mean = float(torch.dot(normalized_weights, nodes).item())
@@ -373,6 +446,16 @@ def summarize_spectrum(
     negative = nodes < -zero_threshold
     positive = nodes > zero_threshold
     near_zero = ~(negative | positive)
+    weight_filter = weights > eigenvalue_weight_threshold
+    weight_filtered_count = int(weight_filter.sum().item())
+    if weight_filtered_count == 0:
+        raise ValueError(
+            "No SLQ quadrature nodes have weight greater than "
+            f"{eigenvalue_weight_threshold:.6g}"
+        )
+    weight_filtered_nodes = nodes[weight_filter]
+    weight_filtered_minimum = float(weight_filtered_nodes.min().item())
+    weight_filtered_maximum = float(weight_filtered_nodes.max().item())
 
     positive_moment = float(
         torch.dot(normalized_weights, torch.clamp(nodes, min=0)).item()
@@ -398,6 +481,16 @@ def summarize_spectrum(
         "estimated_minimum_eigenvalue": minimum,
         "estimated_maximum_eigenvalue": maximum,
         "estimated_spectral_radius": radius,
+        "eigenvalue_weight_threshold": eigenvalue_weight_threshold,
+        "num_nodes_above_weight_threshold": weight_filtered_count,
+        "spectral_mass_above_weight_threshold": float(
+            normalized_weights[weight_filter].sum().item()
+        ),
+        "weight_filtered_minimum_eigenvalue": weight_filtered_minimum,
+        "weight_filtered_maximum_eigenvalue": weight_filtered_maximum,
+        "weight_filtered_spectral_radius": max(
+            abs(weight_filtered_minimum), abs(weight_filtered_maximum)
+        ),
         "mean_eigenvalue": mean,
         "mean_absolute_eigenvalue": mean_abs,
         "positive_curvature_moment": positive_moment,
@@ -603,6 +696,8 @@ def main() -> None:
     device = torch.device(args.device)
 
     checkpoint_dir = Path(args.checkpoint).expanduser().resolve()
+    checkpoint_step = _checkpoint_step(checkpoint_dir)
+    initialization_state = checkpoint_step == 0
     run_config, run_config_path = load_run_config(checkpoint_dir)
     cache_dir = args.cache_dir or run_config["training_args"].get("cache_dir")
     qat_baseline = run_config["training_args"].get("qat_baseline", "ste")
@@ -617,7 +712,34 @@ def main() -> None:
         cache_dir,
         dtype_override=torch.float32,
         attn_implementation="eager",
+        initialize_from_base_model=initialization_state,
     )
+    checkpoint_aqg_scale_backward = run_config["training_args"].get(
+        "aqg_scale_backward"
+    )
+    if checkpoint_aqg_scale_backward is None:
+        checkpoint_aqg_scale_backward = (
+            "aqg"
+            if bool(
+                run_config["training_args"].get(
+                    "aqg_analytic_scale_response", True
+                )
+            )
+            else "frozen"
+        )
+    checkpoint_aqg_analytic_scale_response = (
+        checkpoint_aqg_scale_backward == "aqg"
+    )
+    aqg_scale_gradient_modules_skipped = skip_aqg_scale_gradient_graph(model)
+    if (
+        qat_baseline == "aqg"
+        and checkpoint_aqg_analytic_scale_response
+        and aqg_scale_gradient_modules_skipped == 0
+    ):
+        raise RuntimeError(
+            "AQG scale-gradient graph was enabled by the checkpoint but no "
+            "quantized AQG modules were found to disable"
+        )
     model_args = run_config["model_args"]
     tokenizer = transformers.AutoTokenizer.from_pretrained(
         model_args["input_model_name_or_path"],
@@ -665,7 +787,11 @@ def main() -> None:
     nodes = nodes.detach().float().cpu()
     weights = weights.detach().float().cpu()
     summary = summarize_spectrum(
-        nodes, weights, estimator.dim, args.zero_relative_threshold
+        nodes,
+        weights,
+        estimator.dim,
+        args.zero_relative_threshold,
+        args.eigenvalue_weight_threshold,
     )
 
     output_dir = (
@@ -680,8 +806,29 @@ def main() -> None:
     plot_path = output_dir / "surrogate_hessian_slq.png"
 
     result = {
-        "analysis_version": 3,
+        "analysis_version": 5,
         "checkpoint": str(checkpoint_dir),
+        "checkpoint_step": checkpoint_step,
+        "model_source": (
+            "base_pretrained_model_with_qat_initialization"
+            if initialization_state
+            else "saved_checkpoint"
+        ),
+        "checkpoint_zero_definition": (
+            (
+                "input_model_name_or_path after quantized Linear replacement and "
+                "training-equivalent weight_clip_val initialization, before any "
+                "optimizer step; configured resume checkpoints are not applied"
+            )
+            if initialization_state
+            else None
+        ),
+        "checkpoint_zero_initialization_dtype": (
+            "bfloat16_then_float32_analysis"
+            if initialization_state
+            and bool(run_config["training_args"].get("bf16", True))
+            else ("float32" if initialization_state else None)
+        ),
         "run_config": str(run_config_path),
         "qat_baseline": qat_baseline,
         "matrix_definition": (
@@ -695,6 +842,21 @@ def main() -> None:
             "symmetric; auxiliary quantizer parameters are excluded."
         ),
         "parameter_scope": "quantized linear latent weights only",
+        "aqg_checkpoint_analytic_scale_response": (
+            checkpoint_aqg_analytic_scale_response
+        ),
+        "aqg_checkpoint_scale_backward": checkpoint_aqg_scale_backward,
+        "aqg_scale_gradient_graph_skipped": (
+            aqg_scale_gradient_modules_skipped > 0
+        ),
+        "aqg_scale_gradient_modules_skipped": (
+            aqg_scale_gradient_modules_skipped
+        ),
+        "aqg_scale_gradient_graph_note": (
+            "Learned quantization scales are fixed auxiliary parameters in "
+            "this weight-only H_WW analysis. Omitting their separate AQG "
+            "gradient branch does not change the latent-weight response."
+        ),
         "selected_parameter_tensors": len(parameters),
         "selected_parameter_numel": estimator.dim,
         "selected_layer_names": parameter_names,
@@ -715,6 +877,7 @@ def main() -> None:
         "probe_seed": args.seed,
         "reorthogonalize": args.reorthogonalize,
         "zero_relative_threshold": args.zero_relative_threshold,
+        "eigenvalue_weight_threshold": args.eigenvalue_weight_threshold,
         "spectrum": summary,
         "artifacts": {
             "nodes_pt": str(tensor_path),

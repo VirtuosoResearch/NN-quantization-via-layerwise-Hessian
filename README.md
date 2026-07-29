@@ -35,6 +35,14 @@ The two entrypoints share the standard QAT baseline selectors:
   estimate and one gradient multiplier per quantized weight matrix, applied
   before global gradient clipping. The previous weight/gradient pair and
   secant state are stored in `cpjs_state.pt` for checkpoint continuation.
+- On `large_main.py`, `--qat-baseline jacquant` implements
+  [JacQuant](https://arxiv.org/abs/2605.25469) Base with
+  the paper's Probe estimator (the non-variance-reduced baseline in Appendix
+  E). It keeps the existing hard forward quantizer, replaces the weight STE
+  with one learned surrogate-Jacobian gain per group, and refreshes the gains
+  with Gaussian finite-difference probes. The defaults match the paper: group
+  size 128, update interval 100, probe sigma `1e-3`, and EMA update weight 0.9.
+  Checkpoints store the gains in `jacquant_state.pt`.
 
 Layer-wise CPJS defaults to `--cpjs_granularity layer --cpjs_gamma 1.0` and
 normalizes its penalty with the whole matrix's L2 gradient norm.
@@ -529,6 +537,27 @@ torchrun --nnodes=1 --nproc_per_node=8 src/large_main.py \
   --winq_noise_location none
 ```
 
+Run the JacQuant-Base/Probe baseline through the provided Slurm script. It uses
+the same launcher and weight interface as the STE/AQG submit scripts; W1.58A16
+is the default, and `W=2` selects W2A16.
+The four-GPU default uses per-device batch size 8 and gradient accumulation 2,
+for a global batch size of 64:
+
+```bash
+W=2 sbatch src/submit/submit_llama_jacquant.sh
+```
+
+The optional positional arguments are `CHECKPOINT_ROOT W`, matching the other
+LLaMA submit scripts. The training wrapper also exposes `JACQUANT_GROUP_SIZE`,
+`JACQUANT_UPDATE_INTERVAL`, `JACQUANT_PROBE_SIGMA`, `JACQUANT_BETA`, and
+`JACQUANT_EPS` as environment overrides. Submit-time overrides are preserved;
+for example:
+
+```bash
+W=2 JACQUANT_GROUP_SIZE=32 JACQUANT_UPDATE_INTERVAL=200 \
+  sbatch src/submit/submit_llama_jacquant.sh
+```
+
 This example uses global batch size 64 with 8 GPUs:
 `per_device_train_batch_size=64/(8*1)=8`. For a different number of GPUs, either
 adjust `per_device_train_batch_size` manually or use the helper script. To train
@@ -557,10 +586,12 @@ the remaining early checkpoints are still captured without repeating the
 interpolation. Set `WINQ_REINIT_CHECKPOINT_COUNT=0` in the helper environment,
 or `--winq_reinit_checkpoint_count 0` directly, to disable this behavior.
 
-After training, run downstream evaluation separately:
+After training, run the WikiText2 and QA benchmark evaluation separately.
+Pass a checkpoint directory to evaluate an intermediate checkpoint:
 
 ```bash
-bash src/scripts/large_winq_downstream_eval.sh
+bash src/scripts/large_winq_downstream_eval.sh \
+  ./exps/large-llama-3-1b-winq-w2/checkpoint-32000
 ```
 
 For large-model CAGE, keep the same large entrypoint and switch to:
@@ -587,6 +618,13 @@ Submit the W2A16 Llama-3.2-1B setting (4 B200 GPUs, effective batch size 96):
 sbatch src/scripts/submit_large_quest.sh
 ```
 
+The standard cluster submit wrapper also accepts effective W1.58. It maps the
+three-level weight quantizer to the repository's internal `w_bits=0` encoding:
+
+```bash
+W=1.58 sbatch src/submit/submit_llama_quest.sh
+```
+
 The submission script calls `src/scripts/large_quest_finewebedu_train.sh` and
 writes to `exps/large-llama-3-1b-quest-w2a16`. Override `W_BITS`, `A_BITS`, or
 `QUEST_HADAMARD_BLOCK_SIZE` through the helper environment when needed. The
@@ -605,10 +643,9 @@ conda run -n qat python src/large_eval.py \
   --output_path ./exps/large-llama-3-1b-quest-w2a16/downstream_eval_results.json
 ```
 
-For checkpoints produced by this code, `large_eval.py` can also infer the
-QuEST baseline, activation bits, block size, and trust overrides from
-`large_run_config.json`; the explicit arguments above make the reconstruction
-unambiguous.
+For checkpoints produced by this code, `large_eval.py` infers the base model,
+weight and activation bits, QAT baseline, block size, and trust overrides from
+`large_run_config.json`; the explicit arguments above are optional overrides.
 
 After training, evaluate the quantized model on WikiText2 and the eight QA
 tasks ARC-easy, ARC-challenge, BoolQ, PIQA, SIQA, HellaSwag, OBQA, and
@@ -616,13 +653,141 @@ WinoGrande:
 
 ```bash
 conda run -n qat python src/large_eval.py \
-  --checkpoint_dir ./exps/large-llama-3-1b-winq/final \
-  --model_preset llama-3-1b \
-  --w_bits 2 \
+  --checkpoint_dir ./exps/large-llama-3-1b-winq-w2/checkpoint-32000 \
   --bf16 True \
-  --output_path ./exps/large-llama-3-1b-winq/downstream_eval_results.json
+  --output_path ./exps/large-llama-3-1b-winq-w2/checkpoint-32000/benchmark_eval_results.json
+```
+
+No JSONL corpus is required for this benchmark path.
+`lm-evaluation-harness` loads WikiText2, ARC-easy, ARC-challenge, BoolQ, PIQA,
+SIQA, HellaSwag, OBQA, and WinoGrande through the configured Hugging Face
+dataset cache. The evaluator prints WikiText2 perplexity, each QA task's
+accuracy, and the unweighted mean QA `test_accuracy`. It prefers `acc_norm`
+when a task defines it and otherwise uses `acc`. Tasks are evaluated
+sequentially with one shared model instance so lm-eval does not retain the
+request objects for all nine benchmarks in host memory at the same time.
+
+The repository overrides lm-eval's built-in WikiText task with
+`src/lm_eval_tasks/wikitext/wikitext.yaml`. It loads the official
+`Salesforce/wikitext` `wikitext-2-raw-v1` split and reconstructs document-level
+pages before computing word perplexity. This avoids the unavailable
+`EleutherAI/wikitext_document_level` loader while preserving the benchmark's
+document-level evaluation. It also overrides the built-in `social_iqa` task
+with `src/lm_eval_tasks/siqa/siqa.yaml`, using the Parquet-compatible
+`baber/social_i_qa` mirror. The original prompt, answer choices, label mapping,
+and validation split are unchanged; this avoids the unsupported dataset
+loading script in `allenai/social_i_qa` when using `datasets>=4`.
+
+W&B is used to record the resulting metrics, rather than as the standard
+source for these datasets. Download the benchmark repositories once on the CPU
+partition:
+
+```bash
+sbatch src/scripts/submit_download_benchmark_datasets.sh
+```
+
+After that job succeeds, submit the evaluation as a one-GPU Slurm job. By
+default it reads experiment directory names from `src/scripts/test_exps.txt`,
+selects the last three complete numeric checkpoints in each directory, and
+evaluates all nine tasks for every selected checkpoint:
+
+```bash
+sbatch src/submit/submit_large_benchmark_eval.sh
+```
+
+The evaluation submit script uses the same `rtx-batch` single-GPU Slurm setup
+as the repository's other checkpoint-analysis jobs. It performs a PyTorch CUDA
+initialization check before loading the checkpoint, so a CUDA context problem
+fails immediately instead of after the model has been loaded into host memory.
+
+To run the same workflow interactively, first enter a single-GPU Slurm compute
+shell and then use the interactive wrapper:
+
+```bash
+salloc --partition=rtx-batch --nodes=1 --gpus=1 \
+  --cpus-per-task=8 --mem=64G --time=08:00:00
+srun --pty bash
+bash src/scripts/run_large_benchmark_eval_interactive.sh
+```
+
+The wrapper delegates to `src/submit/submit_large_benchmark_eval.sh`, so it
+uses the same experiment list, last-three selection, completed-result reuse,
+mean/std aggregation, result paths, and W&B settings. Environment overrides
+such as `EVAL_BATCH_SIZE=32`, `LOG_TO_WANDB=False`, or an alternative
+`EXPERIMENT_LIST_FILE` are supported.
+
+An eligible checkpoint has a numeric `checkpoint-STEP` directory, model
+weights, and `trainer_state.json`. Experiments with fewer than three eligible
+checkpoints are skipped. Blank lines and `#` comments are allowed in the list
+file. Override `CHECKPOINT_ROOT`, `EXPERIMENT_LIST_FILE`, `EXPERIMENT_NAMES`,
+`LAST_N_CHECKPOINTS`, `SKIP_EXISTING`, `TASKS`, `EVAL_BATCH_SIZE`, `MAX_LENGTH`,
+`BOOTSTRAP_ITERS`, `WANDB_PROJECT`, `WANDB_ENTITY`, and
+`WANDB_RUN_NAME_SUFFIX` in the submit script. The defaults are
+`LAST_N_CHECKPOINTS=3`, `EVAL_BATCH_SIZE=16`, and `MAX_LENGTH=2048`.
+`BOOTSTRAP_ITERS=0` is used because the reported perplexity and accuracy do not
+require per-task standard-error estimation. To restrict evaluation to selected
+experiments:
+
+```bash
+EXPERIMENT_NAMES="large-llama-3-1b-ste-w1a16 large-llama-3-1b-ste-w2a16" \
+WANDB_PROJECT=NN-quantization-large \
+sbatch src/submit/submit_large_benchmark_eval.sh
+```
+
+Each checkpoint result is stored under
+`results/benchmark_eval/EXPERIMENT/checkpoint-STEP/`. For each experiment,
+`last-3-summary.json` reports all three values plus their mean and population
+standard deviation (`ddof=0`) for WikiText2 perplexity, QA mean
+`test_accuracy`, and every QA task's accuracy. Here `test_accuracy` is first
+computed as the unweighted mean of the eight QA tasks at each checkpoint; its
+reported standard deviation is then computed across the three checkpoint-level
+values. The collection files
+`results/benchmark_eval/last-3-selected-experiments.{json,csv}` contain one row
+per selected experiment.
+
+The script defaults to `LOG_TO_WANDB=True`; set it to `False` for local-only
+results. W&B receives one aggregate run per experiment with
+`eval/perplexity_{mean,std}`, `eval/test_accuracy_{mean,std}`, and
+`eval/<task>/accuracy_{mean,std}`. Individual checkpoint evaluations are not
+logged as separate W&B runs.
+
+The download job stores all benchmark repositories in
+`/work/neu/p2026_0084_neu/dataset/.hf_cache` and writes the completion marker
+`.benchmark-eval-complete`. The GPU evaluation job requires that marker and
+sets `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1`, so it never depends on Hub
+access. The two jobs can also be chained:
+
+```bash
+DOWNLOAD_JOB=$(sbatch --parsable src/scripts/submit_download_benchmark_datasets.sh)
+sbatch --dependency="afterok:${DOWNLOAD_JOB}" \
+  src/submit/submit_large_benchmark_eval.sh
 ```
 
 For local debugging, the large trainer still accepts JSONL files containing one
 `{"text": "..."}` record per line through `--train_jsonl` and optional
 `--eval_jsonl`.
+
+To load a large-model QAT checkpoint and evaluate causal-LM test perplexity
+and next-token top-1 test accuracy, run:
+
+```bash
+bash src/scripts/large_checkpoint_test_eval.sh \
+  ./exps/large-llama-3-1b-winq-w2/checkpoint-32000 \
+  /path/to/test.jsonl
+```
+
+The evaluator reads the base model, quantization bit width, and QAT baseline
+from the nearest `large_run_config.json`. If the test JSONL argument is
+omitted, it reuses the saved `eval_jsonl`, or reconstructs the saved held-out
+evaluation prefix. Results are printed and written to
+`CHECKPOINT_DIR/test_eval_results.json`. An explicit Hugging Face test split
+can also be used:
+
+```bash
+python src/large_test_eval.py \
+  --checkpoint_dir ./exps/large-llama-3-1b-winq-w2/checkpoint-32000 \
+  --dataset_name Salesforce/wikitext \
+  --dataset_config_name wikitext-103-raw-v1 \
+  --dataset_split test \
+  --dataset_text_field text
+```

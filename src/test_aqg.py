@@ -18,7 +18,15 @@ from large_qat.models.utils_quant import (  # noqa: E402
 from large_qat.quantization_scheme import LSQ, STRETCHED_ELASTIC  # noqa: E402
 
 
-def _aqg(weight, alpha, bits, family, ratio=0.25):
+def _aqg(
+    weight,
+    alpha,
+    bits,
+    family,
+    ratio=0.25,
+    weight_backward="aqg",
+    scale_backward="aqg",
+):
     return AnalyticGaussianUniformQuant.apply(
         weight,
         alpha,
@@ -27,7 +35,8 @@ def _aqg(weight, alpha, bits, family, ratio=0.25):
         family,
         ratio,
         6.0,
-        True,
+        weight_backward,
+        scale_backward,
     )
 
 
@@ -93,6 +102,68 @@ class AnalyticGaussianUniformQuantTests(unittest.TestCase):
             for boundary, z in zip(boundaries, standardized)
         )
         torch.testing.assert_close(alpha.grad.squeeze(), torch.tensor(expected))
+
+    def test_scale_response_does_not_change_weight_hessian(self):
+        values = torch.tensor([[-0.7, -0.1, 0.2, 0.8]])
+
+        def weight_hessian_diagonal(scale_response):
+            weight = values.clone().requires_grad_(True)
+            alpha = torch.ones(1, 1, requires_grad=True)
+            output = _aqg(
+                weight,
+                alpha,
+                2,
+                STRETCHED_ELASTIC,
+                scale_backward="aqg" if scale_response else "frozen",
+            ).sum()
+            weight_gradient = torch.autograd.grad(
+                output, weight, create_graph=True
+            )[0]
+            return torch.autograd.grad(weight_gradient.sum(), weight)[0]
+
+        with_scale_response = weight_hessian_diagonal(True)
+        without_scale_response = weight_hessian_diagonal(False)
+        torch.testing.assert_close(without_scale_response, with_scale_response)
+
+    def test_independent_weight_and_scale_backward_configurations(self):
+        values = torch.tensor([[-1.2, -0.2, 0.3, 1.1]])
+
+        def gradients(weight_backward, scale_backward):
+            weight = values.clone().requires_grad_(True)
+            alpha = torch.ones(1, 1, requires_grad=True)
+            output = _aqg(
+                weight,
+                alpha,
+                2,
+                STRETCHED_ELASTIC,
+                weight_backward=weight_backward,
+                scale_backward=scale_backward,
+            )
+            output.sum().backward()
+            return weight.grad, alpha.grad
+
+        ste_weight = values.clone().requires_grad_(True)
+        ste_alpha = torch.ones(1, 1, requires_grad=True)
+        StretchedElasticQuant.apply(
+            ste_weight, ste_alpha, 2, False
+        ).sum().backward()
+        aqg_weight_grad, aqg_scale_grad = gradients("aqg", "aqg")
+
+        weight_only_weight_grad, weight_only_scale_grad = gradients(
+            "aqg", "ste"
+        )
+        torch.testing.assert_close(weight_only_weight_grad, aqg_weight_grad)
+        torch.testing.assert_close(weight_only_scale_grad, ste_alpha.grad)
+
+        scale_only_weight_grad, scale_only_scale_grad = gradients(
+            "ste", "aqg"
+        )
+        torch.testing.assert_close(scale_only_weight_grad, ste_weight.grad)
+        torch.testing.assert_close(scale_only_scale_grad, aqg_scale_grad)
+
+        ste_only_weight_grad, ste_only_scale_grad = gradients("ste", "ste")
+        torch.testing.assert_close(ste_only_weight_grad, ste_weight.grad)
+        torch.testing.assert_close(ste_only_scale_grad, ste_alpha.grad)
 
 
 if __name__ == "__main__":

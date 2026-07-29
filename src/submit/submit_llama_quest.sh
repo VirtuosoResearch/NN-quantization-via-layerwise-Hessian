@@ -11,6 +11,7 @@
 set -euo pipefail
 
 # Examples:
+#   W=1.58 sbatch src/submit/submit_llama_quest.sh
 #   W=1 sbatch src/submit/submit_llama_quest.sh
 #   W=2 sbatch src/submit/submit_llama_quest.sh
 #   W=4 sbatch src/submit/submit_llama_quest.sh
@@ -28,26 +29,35 @@ cd /work/neu/p2026_0084_neu/NN-quantization-via-layerwise-Hessian
 CHECKPOINT_ROOT=${1:-${CHECKPOINT_ROOT:-/scratch/zhang_zhens_neu/QAT/checkpoint}}
 W=${2:-${W:-${W_BITS:-1}}}
 
+# The large-QAT CLI uses the repository-wide w_bits=0 encoding for ternary
+# weights. Keep the effective W1.58 value in the submit interface and run tag.
 case "${W}" in
+  0|1.58|1.585)
+    W=1.58
+    W_BITS=0
+    RUN_TAG=w1.58a16
+    ;;
   1|1.0)
     W=1
     W_BITS=1
+    RUN_TAG=w1a16
     ;;
   2|2.0)
     W=2
     W_BITS=2
+    RUN_TAG=w2a16
     ;;
   4|4.0)
     W=4
     W_BITS=4
+    RUN_TAG=w4a16
     ;;
   *)
-    echo "Unsupported W=${W}; this experiment only supports W1, W2, and W4." >&2
+    echo "Unsupported W=${W}; this experiment only supports W1.58, W1, W2, and W4." >&2
     exit 2
     ;;
 esac
 
-RUN_TAG="w${W_BITS}a16"
 OUT_DIR=${OUT_DIR:-"${CHECKPOINT_ROOT%/}/large-llama-3-1b-quest-${RUN_TAG}"}
 RUN_NAME=${RUN_NAME:-"large-llama-3-1b-finewebedu-quest-${RUN_TAG}"}
 mkdir -p "${CHECKPOINT_ROOT}"

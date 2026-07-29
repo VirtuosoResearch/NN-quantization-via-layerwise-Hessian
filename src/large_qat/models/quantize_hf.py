@@ -73,14 +73,16 @@ def _clone_quantized_linear(
             config=quant_config,
         )
     quantized.to(device=dense.weight.device, dtype=dense.weight.dtype)
-    # Learned quantization scales need FP32 update resolution.  Casting them
-    # to BF16 makes an AdamW step at the 2e-5 training LR smaller than one ULP
-    # for many rows, so the scale remains unchanged for long intervals.  The
-    # large latent matrices stay in the model dtype; only the small row-wise
-    # scale parameters are promoted.
+    # Learned quantization scales and JacQuant's EMA gains need FP32 update
+    # resolution. Casting them to BF16 can make small optimizer/EMA updates
+    # disappear. The large latent matrices stay in the model dtype; only the
+    # small row-wise scales and group-wise gains are promoted.
     weight_clip_val = getattr(quantized, "weight_clip_val", None)
     if isinstance(weight_clip_val, nn.Parameter):
         weight_clip_val.data = weight_clip_val.data.float()
+    jacquant_group_gain = getattr(quantized, "jacquant_group_gain", None)
+    if isinstance(jacquant_group_gain, torch.Tensor):
+        quantized.jacquant_group_gain = jacquant_group_gain.float()
     quantized.weight.copy_(dense.weight)
     if dense.bias is not None:
         quantized.bias.copy_(dense.bias)

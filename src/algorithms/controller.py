@@ -9,6 +9,7 @@ from torch.optim import Optimizer
 from .adapters import configure_small_model_winq_noise
 from .cage import CAGECorrection
 from .cpjs import CPJSGradientScaler
+from .jacquant import JacQuantProbe
 from .qtrust import QuantizedWeightTrustRegion
 from .winq import WinQReinitializer
 
@@ -18,6 +19,7 @@ class QATAlgorithmController:
     cage: Optional[CAGECorrection] = None
     winq: Optional[WinQReinitializer] = None
     cpjs: Optional[CPJSGradientScaler] = None
+    jacquant: Optional[JacQuantProbe] = None
     qtrust: Optional[QuantizedWeightTrustRegion] = None
 
     def state_dict(self) -> Dict[str, Any]:
@@ -25,6 +27,7 @@ class QATAlgorithmController:
             "cage": None if self.cage is None else self.cage.state_dict(),
             "winq": None if self.winq is None else self.winq.state_dict(),
             "cpjs": None if self.cpjs is None else self.cpjs.state_dict(),
+            "jacquant": None if self.jacquant is None else self.jacquant.state_dict(),
             "qtrust": None if self.qtrust is None else self.qtrust.state_dict(),
         }
 
@@ -37,6 +40,8 @@ class QATAlgorithmController:
             self.winq.load_state_dict(state["winq"])
         if self.cpjs is not None and state.get("cpjs") is not None:
             self.cpjs.load_state_dict(state["cpjs"])
+        if self.jacquant is not None and state.get("jacquant") is not None:
+            self.jacquant.load_state_dict(state["jacquant"])
         if self.qtrust is not None and state.get("qtrust") is not None:
             self.qtrust.load_state_dict(state["qtrust"])
 
@@ -54,6 +59,8 @@ class QATAlgorithmController:
             # CPJS already scaled this step's gradients before global clipping,
             # or through its optimizer pre-hook fallback when clipping is off.
             stats.update(self.cpjs.stats)
+        if self.jacquant is not None:
+            stats.update(self.jacquant.step())
         if self.qtrust is not None:
             stats.update(self.qtrust.step())
         return stats
@@ -116,6 +123,19 @@ def make_qat_algorithm_controller(
         inner_optimizer.register_step_pre_hook(cpjs.optimizer_step_pre_hook)
         return QATAlgorithmController(cpjs=cpjs)
 
+    if baseline == "jacquant":
+        return QATAlgorithmController(
+            jacquant=JacQuantProbe(
+                model=model,
+                group_size=cfg.jacquant_group_size,
+                update_interval=cfg.jacquant_update_interval,
+                probe_sigma=cfg.jacquant_probe_sigma,
+                beta=cfg.jacquant_beta,
+                eps=cfg.jacquant_eps,
+                seed=getattr(cfg, "seed", 0),
+            )
+        )
+
     if baseline == "qtrust":
         return QATAlgorithmController(
             qtrust=QuantizedWeightTrustRegion(
@@ -130,6 +150,6 @@ def make_qat_algorithm_controller(
             )
         )
 
-    if baseline not in {"ste", "quest"}:
+    if baseline not in {"ste", "quest", "aqg"}:
         raise ValueError(f"Unknown QAT baseline: {baseline}")
     return QATAlgorithmController()

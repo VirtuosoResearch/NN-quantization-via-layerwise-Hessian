@@ -10,10 +10,12 @@ from transformers import TrainerCallback
 
 from algorithms import QATAlgorithmController, make_qat_algorithm_controller
 
+from .boundary_update_distribution import BoundaryUpdateDistributionTracker
 from .jump_tracking import QWeightJumpTracker
 
 
 CPJS_STATE_NAME = "cpjs_state.pt"
+JACQUANT_STATE_NAME = "jacquant_state.pt"
 QTRUST_STATE_NAME = "qtrust_state.pt"
 WINQ_REINIT_RECORD_NAME = "winq_reinitialization.json"
 
@@ -118,6 +120,31 @@ class SharedQATAlgorithmCallback(TrainerCallback):
                 print(
                     f"CPJS secant state not found in {self.resume_from_checkpoint}; "
                     "the first resumed step will use B=1."
+                )
+        if (
+            self.controller.jacquant is not None
+            and self.resume_from_checkpoint is not None
+        ):
+            jacquant_state_path = (
+                Path(self.resume_from_checkpoint) / JACQUANT_STATE_NAME
+            )
+            if jacquant_state_path.is_file():
+                self.controller.jacquant.load_state_dict(
+                    torch.load(
+                        jacquant_state_path,
+                        map_location="cpu",
+                        weights_only=False,
+                    )
+                )
+                if state.is_world_process_zero:
+                    print(
+                        "Loaded JacQuant surrogate-Jacobian state from "
+                        f"{jacquant_state_path}."
+                    )
+            elif state.is_world_process_zero:
+                print(
+                    f"JacQuant state not found in {self.resume_from_checkpoint}; "
+                    "starting with unit group gains."
                 )
         if self.controller.qtrust is not None and self.resume_from_checkpoint is not None:
             qtrust_state_path = Path(self.resume_from_checkpoint) / QTRUST_STATE_NAME
@@ -308,6 +335,66 @@ class QWeightJumpCallback(TrainerCallback):
         stop_after = int(self.training_args.qweight_jump_stop_after_steps)
         if stop_after > 0 and state.global_step >= start + stop_after:
             control.should_training_stop = True
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs is not None and self.latest_stats:
+            logs.update(self.latest_stats)
+
+
+class BoundaryUpdateDistributionCallback(TrainerCallback):
+    """Measure real latent updates conditional on pre-update boundary distance."""
+
+    def __init__(self, training_args):
+        self.training_args = training_args
+        self.tracker: Optional[BoundaryUpdateDistributionTracker] = None
+        self.latest_stats: Dict[str, float] = {}
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if not state.is_world_process_zero:
+            return
+        output_file = self.training_args.boundary_update_output_file
+        if output_file is None:
+            output_file = str(
+                Path(self.training_args.output_dir)
+                / "boundary_update_distribution.jsonl"
+            )
+        self.tracker = BoundaryUpdateDistributionTracker(
+            kwargs["model"],
+            samples_per_layer=int(
+                self.training_args.boundary_update_samples_per_layer
+            ),
+            include_regex=self.training_args.boundary_update_include_regex,
+            log_by_layer=bool(
+                self.training_args.boundary_update_log_by_layer
+            ),
+            output_file=output_file,
+            distance_edges=self.training_args.boundary_update_distance_edges,
+        )
+        start = int(self.training_args.boundary_update_start_step)
+        if state.global_step >= start:
+            self.tracker.capture(state.global_step)
+        print(
+            "Boundary-conditioned latent-update tracking enabled: "
+            f"start={start}, "
+            f"interval={self.training_args.boundary_update_interval}, "
+            f"samples_per_layer="
+            f"{self.training_args.boundary_update_samples_per_layer}, "
+            f"distance_edges="
+            f"{self.training_args.boundary_update_distance_edges}, "
+            f"output={output_file}"
+        )
+
+    def on_step_end(self, args, state, control, **kwargs):
+        start = int(self.training_args.boundary_update_start_step)
+        if self.tracker is None or state.global_step < start:
+            return control
+        interval = int(self.training_args.boundary_update_interval)
+        if not (state.global_step - start) % interval:
+            self.latest_stats = self.tracker.capture(state.global_step)
+        stop_after = int(self.training_args.boundary_update_stop_after_steps)
+        if stop_after > 0 and state.global_step >= start + stop_after:
+            control.should_training_stop = True
+        return control
 
     def on_log(self, args, state, control, logs=None, **kwargs):
         if logs is not None and self.latest_stats:

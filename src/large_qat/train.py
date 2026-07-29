@@ -18,7 +18,9 @@ from transformers.trainer_utils import (
 
 from .args import parse_large_args
 from .callbacks import (
+    BoundaryUpdateDistributionCallback,
     CPJS_STATE_NAME,
+    JACQUANT_STATE_NAME,
     QTRUST_STATE_NAME,
     QWeightJumpCallback,
     SharedQATAlgorithmCallback,
@@ -98,6 +100,13 @@ class StreamingCheckpointTrainer(Trainer):
                     f".{destination.name}.tmp-{os.getpid()}"
                 )
                 torch.save(controller.cpjs.state_dict(), temporary)
+                os.replace(temporary, destination)
+            if controller is not None and controller.jacquant is not None:
+                destination = output_dir / JACQUANT_STATE_NAME
+                temporary = destination.with_name(
+                    f".{destination.name}.tmp-{os.getpid()}"
+                )
+                torch.save(controller.jacquant.state_dict(), temporary)
                 os.replace(temporary, destination)
             if controller is not None and controller.qtrust is not None:
                 destination = output_dir / QTRUST_STATE_NAME
@@ -279,9 +288,25 @@ def _configure_winq_config(config, model_args, training_args) -> None:
     config.weight_quantizer = infer_weight_quantizer(model_args)
     config.a_bits = getattr(model_args, "a_bits", 4)
     config.qat_baseline = training_args.qat_baseline
-    config.aqg_sigma_step_ratio = training_args.aqg_sigma_step_ratio
-    config.aqg_gaussian_truncation = training_args.aqg_gaussian_truncation
-    config.aqg_analytic_scale_response = training_args.aqg_analytic_scale_response
+    # Analysis and evaluation entry points may pass a lightweight args object
+    # created from an older run config. Keep those checkpoints loadable when
+    # method-specific training options are added.
+    config.aqg_sigma_step_ratio = getattr(
+        training_args, "aqg_sigma_step_ratio", 0.25
+    )
+    config.aqg_gaussian_truncation = getattr(
+        training_args, "aqg_gaussian_truncation", 6.0
+    )
+    config.aqg_analytic_scale_response = getattr(
+        training_args, "aqg_analytic_scale_response", True
+    )
+    config.aqg_weight_backward = getattr(
+        training_args, "aqg_weight_backward", None
+    ) or "aqg"
+    config.aqg_scale_backward = getattr(
+        training_args, "aqg_scale_backward", None
+    )
+    config.jacquant_group_size = getattr(training_args, "jacquant_group_size", 128)
     config.quest_hadamard_block_size = getattr(
         model_args, "quest_hadamard_block_size", 128
     )
@@ -457,7 +482,13 @@ def main():
 
     callbacks = []
     qat_algorithm_callback = None
-    if training_args.qat_baseline in {"winq", "cage", "cpjs", "qtrust"}:
+    if training_args.qat_baseline in {
+        "winq",
+        "cage",
+        "cpjs",
+        "jacquant",
+        "qtrust",
+    }:
         qat_algorithm_callback = SharedQATAlgorithmCallback(
             training_args,
             interpolate_on_train_begin=interpolate_on_train_begin,
@@ -467,6 +498,10 @@ def main():
     if training_args.track_qweight_jumps:
         # Placing this after algorithm callbacks observes the final post-step state.
         callbacks.append(QWeightJumpCallback(training_args))
+    if training_args.track_boundary_update_distribution:
+        # This callback compares the retained pre-step snapshot with the final
+        # state after the real optimizer step and any post-step QAT controller.
+        callbacks.append(BoundaryUpdateDistributionCallback(training_args))
 
     trainer_kwargs = {
         "model": model,

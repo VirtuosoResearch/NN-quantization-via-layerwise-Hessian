@@ -10,6 +10,10 @@ from torch import nn
 # MSE-optimal clipping scales for a standard Gaussian, copied from the
 # official QuEST implementation (IST-DASLab/QuEST, ICML 2025).
 OPTIMAL_GAUSSIAN_SCALES = {
+    # The public W1.58 setting is encoded as w_bits=0 throughout this
+    # repository. The official QuEST implementation lists this scale under
+    # the more precise effective bit width 1.585 = log2(3).
+    0: 1.2240089519030855,
     1: 0.7978845587140913,
     2: 1.4935346200015913,
     3: 2.051068354131873,
@@ -101,10 +105,11 @@ class QuestHadamardTrustQuantizer(nn.Module):
         super().__init__()
         if bits not in OPTIMAL_GAUSSIAN_SCALES:
             raise ValueError(
-                f"QuEST supports integer bit widths 1 through 8, got {bits}"
+                "QuEST supports w_bits=0 (effective W1.58) or integer bit "
+                f"widths 1 through 8, got {bits}"
             )
         self.bits = int(bits)
-        self.n_levels = 2**self.bits
+        self.n_levels = 3 if self.bits == 0 else 2**self.bits
         self.block_size = int(block_size)
         self.trust = (
             float(trust)
@@ -118,12 +123,20 @@ class QuestHadamardTrustQuantizer(nn.Module):
             std = torch.sqrt(torch.mean(x_had.float().square(), dim=-1, keepdim=True))
             std = std.to(dtype=x_had.dtype)
             scale = OPTIMAL_GAUSSIAN_SCALES[self.bits] * std + 1e-8
-            step = 2 * scale / (self.n_levels - 1)
-            x_quant = (
-                torch.round(torch.clamp(x_had, -scale, scale) / step + 0.5)
-                * step
-                - step / 2
-            )
+            if self.bits == 0:
+                # Three symmetric levels {-scale, 0, scale}; thresholds are
+                # at +/- scale/2 and scale is Gaussian-MSE optimal.
+                step = scale
+                x_quant = (
+                    torch.round(torch.clamp(x_had, -scale, scale) / step) * step
+                )
+            else:
+                step = 2 * scale / (self.n_levels - 1)
+                x_quant = (
+                    torch.round(torch.clamp(x_had, -scale, scale) / step + 0.5)
+                    * step
+                    - step / 2
+                )
             trust_mask = (torch.abs(x_quant - x_had) <= std * self.trust).to(
                 x_had.dtype
             )

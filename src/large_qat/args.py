@@ -217,6 +217,68 @@ class LargeTrainingArguments(transformers.TrainingArguments):
         },
     )
 
+    track_boundary_update_distribution: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Bin sampled real latent-weight updates by the coordinates' "
+                "pre-update distance to the nearest quantization boundary. "
+                "Only world-process zero performs this diagnostic."
+            )
+        },
+    )
+    boundary_update_start_step: int = field(
+        default=0,
+        metadata={"help": "First global step retained as the baseline snapshot."},
+    )
+    boundary_update_interval: int = field(
+        default=1,
+        metadata={"help": "Optimizer-step interval between boundary snapshots."},
+    )
+    boundary_update_stop_after_steps: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "Stop training after this many steps beyond "
+                "boundary_update_start_step. Zero disables diagnostic stopping."
+            )
+        },
+    )
+    boundary_update_samples_per_layer: int = field(
+        default=65536,
+        metadata={
+            "help": (
+                "Deterministic samples per quantized layer for the boundary "
+                "diagnostic. Zero retains every coordinate."
+            )
+        },
+    )
+    boundary_update_include_regex: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional regex selecting quantized module names."},
+    )
+    boundary_update_log_by_layer: bool = field(
+        default=False,
+        metadata={"help": "Include per-layer boundary-bin rows in JSONL."},
+    )
+    boundary_update_output_file: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Defaults to OUTPUT_DIR/boundary_update_distribution.jsonl."
+            )
+        },
+    )
+    boundary_update_distance_edges: str = field(
+        default="0,0.05,0.1,0.2,0.4,0.8,inf",
+        metadata={
+            "help": (
+                "Comma-separated left-closed bin edges for "
+                "d=min_j|W/alpha-m_j|; the first edge must be 0 and the last inf."
+            )
+        },
+    )
+
     # Large-model QAT baseline and method-specific training parameters.
     qat_baseline: str = field(
         default="winq",
@@ -224,6 +286,7 @@ class LargeTrainingArguments(transformers.TrainingArguments):
             "choices": [
                 "ste",
                 "aqg",
+                "jacquant",
                 "quest",
                 "cage",
                 "winq",
@@ -259,6 +322,56 @@ class LargeTrainingArguments(transformers.TrainingArguments):
                 "only as a response-cost ablation."
             )
         },
+    )
+    aqg_weight_backward: Optional[str] = field(
+        default=None,
+        metadata={
+            "choices": ["ste", "aqg"],
+            "help": (
+                "Backward Jacobian for latent quantized weights. When omitted, "
+                "AQG uses its Gaussian-smoothed Jacobian."
+            ),
+        },
+    )
+    aqg_scale_backward: Optional[str] = field(
+        default=None,
+        metadata={
+            "choices": ["ste", "aqg", "frozen"],
+            "help": (
+                "Backward Jacobian for learned quantization scales. When "
+                "omitted, aqg_analytic_scale_response preserves the legacy "
+                "AQG behavior."
+            ),
+        },
+    )
+    jacquant_group_size: int = field(
+        default=128,
+        metadata={
+            "help": (
+                "Number of consecutive input-dimension weights sharing one "
+                "JacQuant surrogate-Jacobian scalar."
+            )
+        },
+    )
+    jacquant_update_interval: int = field(
+        default=100,
+        metadata={"help": "Optimizer steps between JacQuant probe refreshes."},
+    )
+    jacquant_probe_sigma: float = field(
+        default=1e-3,
+        metadata={"help": "Standard deviation of JacQuant Gaussian probes."},
+    )
+    jacquant_beta: float = field(
+        default=0.9,
+        metadata={
+            "help": (
+                "Weight of the new clipped slope in the JacQuant EMA update."
+            )
+        },
+    )
+    jacquant_eps: float = field(
+        default=1e-8,
+        metadata={"help": "Least-squares denominator epsilon for JacQuant."},
     )
     cpjs_gamma: float = field(
         default=1.0,
@@ -396,6 +509,7 @@ def parse_large_args():
     if training_args.qat_baseline not in {
         "ste",
         "aqg",
+        "jacquant",
         "quest",
         "cage",
         "winq",
@@ -415,6 +529,37 @@ def parse_large_args():
             or training_args.aqg_gaussian_truncation <= 0
         ):
             raise ValueError("--aqg_gaussian_truncation must be finite and positive")
+        if training_args.aqg_weight_backward not in {None, "ste", "aqg"}:
+            raise ValueError("--aqg_weight_backward must be ste or aqg")
+        if training_args.aqg_scale_backward not in {
+            None,
+            "ste",
+            "aqg",
+            "frozen",
+        }:
+            raise ValueError(
+                "--aqg_scale_backward must be ste, aqg, or frozen"
+            )
+    if training_args.qat_baseline == "jacquant":
+        if training_args.jacquant_group_size <= 0:
+            raise ValueError("--jacquant_group_size must be positive")
+        if training_args.jacquant_update_interval <= 0:
+            raise ValueError("--jacquant_update_interval must be positive")
+        if (
+            not math.isfinite(training_args.jacquant_probe_sigma)
+            or training_args.jacquant_probe_sigma <= 0
+        ):
+            raise ValueError("--jacquant_probe_sigma must be finite and positive")
+        if (
+            not math.isfinite(training_args.jacquant_beta)
+            or not 0 < training_args.jacquant_beta <= 1
+        ):
+            raise ValueError("--jacquant_beta must be finite and in (0, 1]")
+        if (
+            not math.isfinite(training_args.jacquant_eps)
+            or training_args.jacquant_eps <= 0
+        ):
+            raise ValueError("--jacquant_eps must be finite and positive")
     if training_args.qat_baseline == "cpjs":
         if training_args.cpjs_gamma < 0:
             raise ValueError("--cpjs_gamma must be non-negative")
@@ -464,8 +609,11 @@ def parse_large_args():
     if training_args.winq_ste_checkpoint_path and training_args.qat_baseline != "winq":
         raise ValueError("--winq_ste_checkpoint_path requires --qat_baseline winq")
     if training_args.qat_baseline == "quest":
-        if model_args.w_bits not in range(1, 9):
-            raise ValueError("QuEST requires --w_bits between 1 and 8")
+        if not (model_args.w_bits == 0 or model_args.w_bits in range(1, 9)):
+            raise ValueError(
+                "QuEST requires --w_bits=0 for effective W1.58, or --w_bits "
+                "between 1 and 8"
+            )
         if not (model_args.a_bits in range(1, 9) or model_args.a_bits == 16):
             raise ValueError(
                 "QuEST requires --a_bits between 1 and 8, or 16 to disable "
@@ -474,11 +622,11 @@ def parse_large_args():
         block_size = model_args.quest_hadamard_block_size
         if block_size <= 0 or block_size & (block_size - 1):
             raise ValueError("--quest_hadamard_block_size must be a power of two")
-    if training_args.qat_baseline in {"ste", "aqg", "qtrust"} and not (
+    if training_args.qat_baseline in {"ste", "aqg", "jacquant", "qtrust"} and not (
         model_args.a_bits in range(1, 9) or model_args.a_bits == 16
     ):
         raise ValueError(
-            "STE/AQG/qtrust requires --a_bits between 1 and 8, or 16 to disable "
+            "STE/AQG/JacQuant/qtrust requires --a_bits between 1 and 8, or 16 to disable "
             "activation quantization"
         )
     if training_args.qweight_jump_start_step < 0:
@@ -497,6 +645,21 @@ def parse_large_args():
         raise ValueError(
             "--qweight_jump_oscillation_threshold must be non-negative"
         )
+    if training_args.boundary_update_start_step < 0:
+        raise ValueError("--boundary_update_start_step must be non-negative")
+    if training_args.boundary_update_interval <= 0:
+        raise ValueError("--boundary_update_interval must be positive")
+    if training_args.boundary_update_stop_after_steps < 0:
+        raise ValueError(
+            "--boundary_update_stop_after_steps must be non-negative"
+        )
+    if training_args.boundary_update_samples_per_layer < 0:
+        raise ValueError(
+            "--boundary_update_samples_per_layer must be non-negative"
+        )
+    from .boundary_update_distribution import parse_boundary_distance_edges
+
+    parse_boundary_distance_edges(training_args.boundary_update_distance_edges)
     return model_args, data_args, training_args
 
 

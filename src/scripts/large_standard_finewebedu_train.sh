@@ -42,6 +42,14 @@ MASTER_PORT=${MASTER_PORT:-$((20000 + ${SLURM_JOB_ID:-0} % 20000))}
 AQG_SIGMA_STEP_RATIO=${AQG_SIGMA_STEP_RATIO:-0.25}
 AQG_GAUSSIAN_TRUNCATION=${AQG_GAUSSIAN_TRUNCATION:-6.0}
 AQG_ANALYTIC_SCALE_RESPONSE=${AQG_ANALYTIC_SCALE_RESPONSE:-True}
+AQG_WEIGHT_BACKWARD=${AQG_WEIGHT_BACKWARD:-}
+AQG_SCALE_BACKWARD=${AQG_SCALE_BACKWARD:-}
+
+JACQUANT_GROUP_SIZE=${JACQUANT_GROUP_SIZE:-128}
+JACQUANT_UPDATE_INTERVAL=${JACQUANT_UPDATE_INTERVAL:-100}
+JACQUANT_PROBE_SIGMA=${JACQUANT_PROBE_SIGMA:-1e-3}
+JACQUANT_BETA=${JACQUANT_BETA:-0.9}
+JACQUANT_EPS=${JACQUANT_EPS:-1e-8}
 
 QTRUST_SAMPLES_PER_LAYER=${QTRUST_SAMPLES_PER_LAYER:-8192}
 QTRUST_CALIBRATION_STEPS=${QTRUST_CALIBRATION_STEPS:-100}
@@ -65,10 +73,19 @@ echo "Training ${QAT_BASELINE} ${MODEL_PRESET} ${WEIGHT_QUANTIZER} W${W_BITS}A${
 echo "Output directory: ${OUT_DIR}"
 echo "Dataset: ${DATASET_NAME} (${DATASET_CONFIG_NAME})"
 echo "QAT baseline: ${QAT_BASELINE}"
+if [[ "${QAT_BASELINE}" == "aqg" ]]; then
+  echo "AQG backward: weight=${AQG_WEIGHT_BACKWARD:-aqg}, scale=${AQG_SCALE_BACKWARD:-legacy}, sigma_step_ratio=${AQG_SIGMA_STEP_RATIO}"
+fi
 
 extra_args=()
 if [[ -n "${RESUME_FROM_CHECKPOINT_PATH}" ]]; then
   extra_args+=(--resume_from_checkpoint_path "${RESUME_FROM_CHECKPOINT_PATH}")
+fi
+if [[ -n "${AQG_WEIGHT_BACKWARD}" ]]; then
+  extra_args+=(--aqg_weight_backward "${AQG_WEIGHT_BACKWARD}")
+fi
+if [[ -n "${AQG_SCALE_BACKWARD}" ]]; then
+  extra_args+=(--aqg_scale_backward "${AQG_SCALE_BACKWARD}")
 fi
 
 torchrun --nnodes=1 --nproc_per_node="${NUM_GPUS}" \
@@ -116,6 +133,11 @@ torchrun --nnodes=1 --nproc_per_node="${NUM_GPUS}" \
   --aqg_sigma_step_ratio "${AQG_SIGMA_STEP_RATIO}" \
   --aqg_gaussian_truncation "${AQG_GAUSSIAN_TRUNCATION}" \
   --aqg_analytic_scale_response "${AQG_ANALYTIC_SCALE_RESPONSE}" \
+  --jacquant_group_size "${JACQUANT_GROUP_SIZE}" \
+  --jacquant_update_interval "${JACQUANT_UPDATE_INTERVAL}" \
+  --jacquant_probe_sigma "${JACQUANT_PROBE_SIGMA}" \
+  --jacquant_beta "${JACQUANT_BETA}" \
+  --jacquant_eps "${JACQUANT_EPS}" \
   --qtrust_samples_per_layer "${QTRUST_SAMPLES_PER_LAYER}" \
   --qtrust_calibration_steps "${QTRUST_CALIBRATION_STEPS}" \
   --qtrust_tolerance "${QTRUST_TOLERANCE}" \

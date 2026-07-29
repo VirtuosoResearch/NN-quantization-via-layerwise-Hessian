@@ -40,6 +40,6 @@ SAVE_TOTAL_LIMIT=1000 \
 CHECKPOINT_ROOT="${CHECKPOINT_ROOT}" \
 OUTPUT_ROOT="${CHECKPOINT_ROOT}" \
 CACHE_DIR="${HF_HOME}" \
-W_BITS=1 \
+W_BITS=2 \
 A_BITS=16 \
 bash src/scripts/large_standard_finewebedu_train.sh

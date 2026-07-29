@@ -29,7 +29,7 @@ from algorithms.adapters import iter_quantized_weight_handles
 from analyze_winq_clip_activation import ste_active_mask
 from large_qat.data import TextBlockIterableDataset
 from large_qat.models import quantize_lm_projection_linears
-from large_qat.train import _configure_winq_config
+from large_qat.train import _configure_winq_config, _initialize_weight_clip_values
 
 
 def parse_args() -> argparse.Namespace:
@@ -72,17 +72,37 @@ def load_model(
     cache_dir: Optional[str],
     dtype_override: Optional[torch.dtype] = None,
     attn_implementation: Optional[str] = None,
+    initialize_from_base_model: bool = False,
 ) -> torch.nn.Module:
     model_args_dict = run_config["model_args"]
     training_args_dict = run_config["training_args"]
     base_model = model_args_dict["input_model_name_or_path"]
     bf16 = bool(training_args_dict.get("bf16", True))
-    dtype = dtype_override or (torch.bfloat16 if bf16 else torch.float32)
+    training_dtype = torch.bfloat16 if bf16 else torch.float32
+    dtype = dtype_override or training_dtype
+    # A virtual checkpoint-0 must reproduce the dtype in which training built
+    # and initialized the model. Convert it to the requested analysis dtype only
+    # after QAT scale initialization.
+    load_dtype = training_dtype if initialize_from_base_model else dtype
 
     config = transformers.AutoConfig.from_pretrained(base_model, cache_dir=cache_dir)
     model_args = SimpleNamespace(**model_args_dict)
     qat_args = SimpleNamespace(
         qat_baseline=training_args_dict.get("qat_baseline", "ste"),
+        aqg_sigma_step_ratio=training_args_dict.get("aqg_sigma_step_ratio", 0.25),
+        aqg_gaussian_truncation=training_args_dict.get(
+            "aqg_gaussian_truncation", 6.0
+        ),
+        aqg_analytic_scale_response=training_args_dict.get(
+            "aqg_analytic_scale_response", True
+        ),
+        aqg_weight_backward=training_args_dict.get(
+            "aqg_weight_backward"
+        ),
+        aqg_scale_backward=training_args_dict.get(
+            "aqg_scale_backward"
+        ),
+        jacquant_group_size=training_args_dict.get("jacquant_group_size", 128),
         # Diagnostics are deterministic even if a source WinQ run used noise.
         winq_noise_sigma=0.0,
         winq_clip_noise_sigma=0.0,
@@ -93,7 +113,7 @@ def load_model(
     load_kwargs = dict(
         config=config,
         cache_dir=cache_dir,
-        torch_dtype=dtype,
+        torch_dtype=load_dtype,
         low_cpu_mem_usage=True,
     )
     if attn_implementation is not None:
@@ -105,21 +125,28 @@ def load_model(
     if bool(model_args.share_embedding):
         model.tie_weights()
 
-    model_path = checkpoint_dir / "model.safetensors"
-    if not model_path.is_file():
-        raise FileNotFoundError(model_path)
-    state_dict = load_file(str(model_path), device="cpu")
-    missing, unexpected = model.load_state_dict(state_dict, strict=False)
-    if unexpected:
-        raise RuntimeError(f"Unexpected checkpoint keys: {unexpected[:10]}")
-    non_tied_missing = [name for name in missing if name != "lm_head.weight"]
-    if non_tied_missing:
-        raise RuntimeError(f"Missing checkpoint keys: {non_tied_missing[:10]}")
-    del state_dict
-    gc.collect()
+    if initialize_from_base_model:
+        # Match large_qat.train immediately after the pretrained model's Linear
+        # layers are replaced by their QAT counterparts and before Trainer
+        # performs any optimizer step.
+        if not bool(model_args_dict.get("contain_weight_clip_val", False)):
+            _initialize_weight_clip_values(model, int(model_args.w_bits))
+    else:
+        model_path = checkpoint_dir / "model.safetensors"
+        if not model_path.is_file():
+            raise FileNotFoundError(model_path)
+        state_dict = load_file(str(model_path), device="cpu")
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected checkpoint keys: {unexpected[:10]}")
+        non_tied_missing = [name for name in missing if name != "lm_head.weight"]
+        if non_tied_missing:
+            raise RuntimeError(f"Missing checkpoint keys: {non_tied_missing[:10]}")
+        del state_dict
+        gc.collect()
 
     model.config.use_cache = False
-    model.to(device)
+    model.to(device=device, dtype=dtype)
     # Evaluation mode removes dropout while retaining autograd.  The QAT
     # quantizers remain active because they are explicit modules/functions.
     model.eval()

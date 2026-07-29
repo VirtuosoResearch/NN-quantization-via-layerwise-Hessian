@@ -13,7 +13,7 @@ set -euo pipefail
 
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
   echo "This is a Slurm submission script. Run it with:" >&2
-  echo "  sbatch src/scripts/submit_checkpoint_surrogate_hessian_slq.sh" >&2
+  echo "  sbatch src/submit/submit_checkpoint_surrogate_hessian_slq.sh" >&2
   echo "Do not run it with bash; #SBATCH resource requests would be ignored." >&2
   exit 1
 fi
@@ -31,17 +31,18 @@ cd /work/neu/p2026_0084_neu/NN-quantization-via-layerwise-Hessian
 
 CHECKPOINT_ROOT=${CHECKPOINT_ROOT:-/scratch/zhang_zhens_neu/QAT/checkpoint}
 # EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-qwen-3-1.7b-ste-w1a16}
-# EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-ste-w1.58a16}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-ste-stretched-elastic-v2-w1.58a16}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-ste-w1a16}
+# EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-ste-stretched-elastic-v3-w1.58a16}
+# EXPERIMENT_NAME=${EXPERIMENT_NAME:-large-llama-3-1b-aqg-w1a16-sigma0.25-scaleTrue}
 EXPERIMENT_DIR=${EXPERIMENT_DIR:-${CHECKPOINT_ROOT%/}/${EXPERIMENT_NAME}}
 EXPERIMENT_LABEL=${EXPERIMENT_DIR%/}
 EXPERIMENT_LABEL=${EXPERIMENT_LABEL##*/}
 RESULTS_ROOT=${RESULTS_ROOT:-./results/surrogate_hessian_slq}
-CHECKPOINT_STEPS=${CHECKPOINT_STEPS:-"2000 10000 18000"}
+CHECKPOINT_STEPS=${CHECKPOINT_STEPS:-"52000"}
 NUM_LANCZOS=${NUM_LANCZOS:-30}
-NUM_PROBES=${NUM_PROBES:-3}
+NUM_PROBES=${NUM_PROBES:-20}
 NUM_BATCHES=${NUM_BATCHES:-1}
-BLOCK_SIZE=${BLOCK_SIZE:-128}
+BLOCK_SIZE=${BLOCK_SIZE:-2048}
 SEED=${SEED:-42}
 CACHE_DIR=${CACHE_DIR:-/work/neu/p2026_0084_neu/dataset/.hf_cache}
 INCLUDE_REGEX=${INCLUDE_REGEX:-}
@@ -88,14 +89,19 @@ for step in "${STEP_ARRAY[@]}"; do
     exit 1
   fi
   checkpoint="${EXPERIMENT_DIR%/}/checkpoint-${step}"
-  state_path="${checkpoint}/streaming_state_rank0.pt"
-  if [[ ! -f "${checkpoint}/model.safetensors" ]]; then
-    echo "Missing checkpoint model: ${checkpoint}/model.safetensors" >&2
-    exit 1
-  fi
-  if [[ ! -f "${checkpoint}/streaming_state_complete.json" || ! -f "${state_path}" ]]; then
-    echo "Checkpoint lacks completed streaming state: ${checkpoint}" >&2
-    echo "Use checkpoints from the updated run, not ste-w2-old." >&2
+  if [[ "${step}" != "0" ]]; then
+    state_path="${checkpoint}/streaming_state_rank0.pt"
+    if [[ ! -f "${checkpoint}/model.safetensors" ]]; then
+      echo "Missing checkpoint model: ${checkpoint}/model.safetensors" >&2
+      exit 1
+    fi
+    if [[ ! -f "${checkpoint}/streaming_state_complete.json" || ! -f "${state_path}" ]]; then
+      echo "Checkpoint lacks completed streaming state: ${checkpoint}" >&2
+      echo "Use checkpoints from the updated run, not ste-w2-old." >&2
+      exit 1
+    fi
+  elif [[ ! -f "${EXPERIMENT_DIR%/}/large_run_config.json" ]]; then
+    echo "checkpoint-0 requires ${EXPERIMENT_DIR%/}/large_run_config.json" >&2
     exit 1
   fi
 
