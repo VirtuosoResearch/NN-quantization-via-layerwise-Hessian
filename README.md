@@ -1,15 +1,10 @@
-# Large-model quantization-aware training
+# Improved Quantization Aware Training Around Saddle Points Using Boundary-Aware Gradients
 
-This anonymous repository contains the large-model quantization-aware training
-(QAT) implementation. It supports two surrogate-gradient algorithms:
+This anonymous repository contains the Improved Quantization Aware Training Around Saddle Points Using Boundary-Aware Gradients implementation. It supports two surrogate-gradient algorithms:
 
 - `ste`: straight-through estimator.
 - `bagrad`: the Gaussian-smoothed quantizer-gradient method.
 
-The hard forward quantization functions are shared by both algorithms. W0 and
-W2 use the stretched-elastic quantizer; other supported bit widths use the LSQ
-extension. Activation quantization uses a per-token symmetric STE quantizer and
-is disabled when `--a_bits 16` is selected.
 
 ## Installation
 
@@ -21,8 +16,7 @@ python -m pip install -r requirements.txt
 
 ## Training
 
-Run all commands from the repository root. The entry point is a Python file;
-there are no cluster submission scripts in this repository.
+Run all commands from the repository root.
 
 STE example:
 
@@ -64,13 +58,9 @@ python src/large_main.py \
   --save_steps 100
 ```
 
-Use `--input_model_name_or_path` instead of `--model_preset` for another
-decoder-only Hugging Face model. Local JSONL training data is supported through
-`--train_jsonl`; each record must contain a `text` field.
+Use `--input_model_name_or_path` instead of `--model_preset` for another decoder-only Hugging Face model. Local JSONL training data is supported through `--train_jsonl`; each record must contain a `text` field.
 
-Training resumes from the latest checkpoint in `--output_dir` by default. Use
-`--auto_resume False` to disable this behavior or
-`--resume_from_checkpoint_path PATH` to select a checkpoint explicitly.
+Training resumes from the latest checkpoint in `--output_dir` by default. Use `--auto_resume False` to disable this behavior or `--resume_from_checkpoint_path PATH` to select a checkpoint explicitly.
 
 ## Repository layout
 
